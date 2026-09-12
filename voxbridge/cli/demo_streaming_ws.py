@@ -48,6 +48,8 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from voxbridge.asr import ASREngineRegistry, EngineBinding
+from voxbridge.asr.text import StablePrefixGate, split_unpunctuated_chinese
 from voxbridge.streaming.backpressure import QueueBackpressureController
 from voxbridge.streaming.context_schedule import (
     ContextSchedule,
@@ -5350,9 +5352,15 @@ def _create_app(
     asr: Any,
     translator: Optional[LocalTranslator] = None,
     tts_synthesizer: Any = None,
+    asr_registry: Optional[ASREngineRegistry] = None,
 ) -> FastAPI:
     app = FastAPI(title="VoxBridge Streaming WebSocket Demo")
-    infer_lock = asyncio.Lock()
+    asr_registry = asr_registry or ASREngineRegistry(
+        asr, qwen_backend=getattr(args, "backend", "vllm"),
+        zipformer_model_dir=getattr(args, "zipformer_model_dir", ""),
+        zipformer_num_threads=getattr(args, "zipformer_num_threads", 2),
+    )
+    app.state.asr_registry = asr_registry
     tts_synthesis_lock = asyncio.Lock()
     app.state.tts_jobs = TTSJobRegistry(
         ttl_sec=max(1.0, float(getattr(args, "tts_job_ttl_sec", 1800.0))),
@@ -5407,7 +5415,6 @@ def _create_app(
             getattr(args, "disable_tts_global_auto_speed", False)
         ),
     )
-    asr_tokenizer = getattr(getattr(asr, "processor", None), "tokenizer", None)
     runtime = SimpleNamespace(active_connections=0)
     translator_accepts_direction = False
     translator_accepts_strict_target_language = False
@@ -5564,7 +5571,13 @@ def _create_app(
         force_language: Optional[str],
         elapsed_sec: float = 0.0,
         session_context_terms: Optional[Tuple[str, ...]] = None,
+        engine: Optional[EngineBinding] = None,
     ):
+        engine = engine or asr_registry.get()
+        if not engine.supports_context:
+            streaming_state = engine.asr.init_streaming_state(language=force_language)
+            streaming_state._voxbridge_stream_decode_count = 0
+            return streaming_state
         selected_terms = _context_terms_for(
             force_language,
             elapsed_sec,
@@ -5580,7 +5593,7 @@ def _create_app(
         )
         if force_language is not None:
             kwargs["language"] = force_language
-        streaming_state = asr.init_streaming_state(**kwargs)
+        streaming_state = engine.asr.init_streaming_state(**kwargs)
         setattr(
             streaming_state,
             "_voxbridge_final_context",
@@ -6072,7 +6085,12 @@ def _create_app(
         runtime.active_connections += 1
         peer = f"{websocket.client.host}:{websocket.client.port}" if websocket.client else "unknown"
 
-        use_vllm_streaming = getattr(args, "backend", "vllm") == "vllm"
+        engine_binding = asr_registry.get()
+        asr = engine_binding.asr
+        asr_tokenizer = engine_binding.tokenizer
+        infer_lock = engine_binding.infer_lock
+        use_vllm_streaming = engine_binding.streaming
+        capture_started = False
         session_force_language = _normalize_force_language(getattr(args, "force_language", None))
         session_context_terms: Optional[Tuple[str, ...]] = None
         state = None
@@ -6185,11 +6203,29 @@ def _create_app(
         )
 
         def _split_subtitle_units(text: str) -> Tuple[List[str], str]:
-            return _split_translation_units_and_tail(
+            units, tail = _split_translation_units_and_tail(
                 text,
                 target_cjk_chars=int(stable_clause_target_cjk_chars),
                 target_latin_words=int(stable_clause_target_latin_words),
             )
+            if engine_binding.id == "zipformer-xl":
+                native_units, tail = split_unpunctuated_chinese(
+                    tail, target_chars=int(stable_clause_target_cjk_chars),
+                )
+                units.extend(native_units)
+            return units, tail
+
+        native_prefix_gate = StablePrefixGate(
+            stable_sec=early_translation_stable_sec,
+            stable_hits=early_translation_stable_hits,
+        )
+
+        def _lookahead_count(text: str) -> Optional[int]:
+            if engine_binding.id == "zipformer-xl":
+                # Character lookahead complements temporal stability; it is not
+                # a claim that Sherpa has Qwen's rollback-token semantics.
+                return len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", str(text or "")))
+            return _count_tokenizer_tokens(asr_tokenizer, text)
 
         last_text_snapshot = ""
         last_text_advance_at = time.monotonic()
@@ -6505,6 +6541,7 @@ def _create_app(
                 "peer": peer,
                 "event": str(event or ""),
                 "state_generation": int(state_generation),
+                "asr_engine": engine_binding.id,
                 "finish_mode": str(finish_mode or ""),
                 "finish_reason": str(finish_reason or ""),
                 "finish_requested": bool(finish_requested),
@@ -6880,6 +6917,8 @@ def _create_app(
             return fallback_snapshot if fallback_snapshot_used else ""
 
         async def _apply_segment_final_context(local_state: Any, *, reason: str) -> bool:
+            if not engine_binding.supports_final_redecode:
+                return False
             legacy_context_redecode = bool(
                 asr_context_apply_mode == "segment_final"
                 and str(getattr(local_state, "_voxbridge_final_context", "") or "")
@@ -8647,6 +8686,10 @@ def _create_app(
             snapshot = str(text or "").strip()
             if not snapshot:
                 return False
+            if engine_binding.id == "zipformer-xl":
+                # The audio VAD has already confirmed this endpoint. Native EOF
+                # drains right context; punctuation cannot be required here.
+                return True
             if force:
                 return True
             if bool(re.search(r"[。！？!?…]+[\"'”’)\]）】》]*$", snapshot)):
@@ -8665,6 +8708,8 @@ def _create_app(
             if not snapshot:
                 return False
             if cut_reason == "vad_silence":
+                if engine_binding.id == "zipformer-xl":
+                    return True
                 if force_finalize:
                     return True
                 # Require stronger confirmation for VAD silence cuts:
@@ -9434,6 +9479,7 @@ def _create_app(
             subtitle_state.tentative_tail = ""
             _reset_completed_candidate_cursor()
             _reset_early_translation_holdback_state()
+            native_prefix_gate.clear()
 
             overlap_audio = np.zeros((0,), dtype=np.float32)
             local_audio_accum = getattr(local_state, "audio_accum", None)
@@ -9447,6 +9493,7 @@ def _create_app(
                 session_force_language,
                 context_elapsed_sec,
                 session_context_terms,
+                engine_binding,
             )
             _trace_asr_context(
                 session_force_language,
@@ -9890,8 +9937,8 @@ def _create_app(
                     if early_translation_short_english
                     else int(early_translation_stable_hits)
                 )
-                lookahead_token_count = _count_tokenizer_tokens(asr_tokenizer, tail)
-                early_translation_tokenizer_available = lookahead_token_count is not None
+                lookahead_token_count = _lookahead_count(tail)
+                early_translation_tokenizer_available = asr_tokenizer is not None and lookahead_token_count is not None
                 early_translation_lookahead_tokens = max(0, int(lookahead_token_count or 0))
                 early_translation_rollback_safe = bool(
                     lookahead_token_count is not None
@@ -9968,6 +10015,12 @@ def _create_app(
             else:
                 _reset_early_translation_holdback_state()
 
+            if engine_binding.id == "zipformer-xl" and not force_tail and not commit_all_completed:
+                ready_end = native_prefix_gate.ready_end(
+                    completed, effective_committed_count, ready_end,
+                    seq=seq_no, now=time.monotonic(),
+                )
+
             short_english_slice_fragment_held = False
             short_english_slice_fragment_index = -1
             short_english_slice_fragment_text = ""
@@ -10010,7 +10063,7 @@ def _create_app(
                             str(tail or "").strip(),
                         ]
                     )
-                    lookahead_count = _count_tokenizer_tokens(asr_tokenizer, following_text)
+                    lookahead_count = _lookahead_count(following_text)
                     lookahead_tokens = max(0, int(lookahead_count or 0))
                     if (
                         lookahead_count is not None
@@ -10904,6 +10957,7 @@ def _create_app(
             return subtitle_state.tentative_tail
 
         async def _send_json(payload: Dict[str, Any]) -> None:
+            payload.setdefault("asr_engine", engine_binding.id)
             if subtitle_trace_log:
                 p = payload if isinstance(payload, dict) else {}
                 msg_type = str(p.get("type", "")).strip()
@@ -12063,6 +12117,7 @@ def _create_app(
                     session_force_language,
                     0.0,
                     session_context_terms,
+                    engine_binding,
                 )
                 _trace_asr_context(
                     session_force_language,
@@ -12080,6 +12135,7 @@ def _create_app(
                 {
                     "type": "ready",
                     "sample_rate": SAMPLE_RATE,
+                    "asr_engines": asr_registry.describe(),
                     "translation_direction": str(translation_runtime.direction or "zh2en"),
                     "translation_source_language": str(translation_runtime.source_language or ""),
                     "translation_target_language": str(translation_runtime.target_language or ""),
@@ -12120,6 +12176,7 @@ def _create_app(
                         await _send_json({"type": "error", "message": "audio frame too large"})
                         continue
 
+                    capture_started = True
                     stats.raw_frames += 1
                     stats.raw_samples += int(wav.size)
                     replayed_timeline_samples = min(
@@ -12181,12 +12238,26 @@ def _create_app(
                     _trace_event("ws_text_recv", type=msg_type)
                     if msg_type == "start":
                         stats.start_msgs += 1
+                        requested_engine_id = str(payload.get("asr_engine", "qwen3-asr"))
+                        if (capture_started and not finished
+                                and requested_engine_id != engine_binding.id):
+                            await _send_json({"type": "error", "message":
+                                "Stop capture before switching ASR engine"})
+                            continue
                         requested_force_language = session_force_language
                         if "language" in payload:
                             requested_force_language = _normalize_force_language(payload.get("language"))
                         requested_translation_direction = _normalize_translation_direction(
                             payload.get("translation_direction", translation_runtime.direction)
                         )
+                        # Explicit direction is authoritative. Legacy language-only clients
+                        # retain their choice and receive a matching translation direction.
+                        if "translation_direction" in payload or "language" not in payload:
+                            requested_force_language = (
+                                "English" if requested_translation_direction == "en2zh" else "Chinese"
+                            )
+                        elif requested_force_language == "English":
+                            requested_translation_direction = "en2zh"
                         requested_tts_enabled = bool(payload.get("tts_enabled", False))
                         requested_tts_client_id = str(payload.get("tts_client_id", "") or "")
                         requested_context_terms: Optional[Tuple[str, ...]] = None
@@ -12210,6 +12281,22 @@ def _create_app(
                             )
                             continue
 
+                        try:
+                            # Announce loading without falsely claiming capture has started.
+                            if requested_engine_id == "zipformer-xl":
+                                if requested_force_language != "Chinese":
+                                    raise ValueError("Zipformer XL supports Chinese only; select Qwen3-ASR for English")
+                                if asr_registry.describe()[1]["load_state"] != "ready":
+                                    await _send_json({"type": "asr_loading", "asr_engine": requested_engine_id})
+                            requested_binding = await asyncio.to_thread(
+                                asr_registry.get, requested_engine_id, requested_force_language,
+                            )
+                        except Exception as exc:
+                            _trace_event("start_failed", error=str(exc), requested_asr_engine=requested_engine_id)
+                            await _send_json({"type": "error", "message": f"start failed: {exc}"})
+                            continue
+                        if not requested_binding.supports_context:
+                            requested_context_terms = ()
                         requested_effective_terms = _context_terms_for(
                             requested_force_language,
                             0.0,
@@ -12236,12 +12323,13 @@ def _create_app(
                             **context_metadata,
                         )
                         try:
-                            if use_vllm_streaming:
+                            if requested_binding.streaming:
                                 new_state = await asyncio.to_thread(
                                     _new_vllm_state,
                                     requested_force_language,
                                     0.0,
                                     requested_context_terms,
+                                    requested_binding,
                                 )
                                 _trace_asr_context(
                                     requested_force_language,
@@ -12255,6 +12343,21 @@ def _create_app(
                                     requested_context_terms,
                                 )
 
+                            engine_binding = requested_binding
+                            asr = engine_binding.asr
+                            asr_tokenizer = engine_binding.tokenizer
+                            infer_lock = engine_binding.infer_lock
+                            use_vllm_streaming = engine_binding.streaming
+                            final_redecode_on_stop = bool(getattr(args, "final_redecode_on_stop", False)) and engine_binding.supports_final_redecode
+                            segment_final_redecode = bool(getattr(args, "segment_final_redecode", False)) and engine_binding.supports_final_redecode
+                            segment_overlap_samples = int(segment_overlap_sec * SAMPLE_RATE) if engine_binding.supports_overlap else 0
+                            tts_runtime.ordered = RevisionStableTTSBuffer(
+                                stable_sec=tts_revision_stable_sec,
+                                latest_revision_grace_sec=tts_latest_revision_grace_sec,
+                                hold_latest_until_sealed=segment_final_redecode,
+                            )
+                            capture_started = True
+                            native_prefix_gate.clear()
                             session_force_language = requested_force_language
                             session_context_terms = requested_context_terms
                             finish_mode = "stop"
@@ -12399,6 +12502,11 @@ def _create_app(
 
                     if msg_type == "set_translation_direction":
                         requested_direction = _normalize_translation_direction(payload.get("translation_direction"))
+                        if (engine_binding.id == "zipformer-xl" and capture_started and not finished
+                                and requested_direction != translation_runtime.direction):
+                            await _send_json({"type": "error", "message":
+                                "Stop capture before changing translation direction"})
+                            continue
                         await _set_translation_direction(
                             requested_direction,
                             clear_pending=True,
@@ -12657,6 +12765,8 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="VoxBridge Streaming Web Demo (HTTPS + WebSocket)")
     p.add_argument("--asr-model-path", default="Qwen/Qwen3-ASR-0.6B", help="Model name or local path")
     p.add_argument("--backend", default="vllm", choices=["transformers", "vllm"], help="Inference backend")
+    p.add_argument("--zipformer-model-dir", default=os.environ.get("VOXBRIDGE_ZIPFORMER_MODEL_DIR", ""), help="Optional native streaming Chinese Zipformer XL model directory (lazy loaded)")
+    p.add_argument("--zipformer-num-threads", type=int, default=2, help="CPU threads for Zipformer XL (default: 2)")
     p.add_argument("--host", default="0.0.0.0", help="Bind host")
     p.add_argument("--port", type=int, default=8024, help="Bind port")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.8, help="vLLM GPU memory utilization")
