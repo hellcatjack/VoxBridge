@@ -2714,6 +2714,14 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
             <option value="en2zh">英文 -> 中文</option>
           </select>
         </label>
+        <label class="direction-select" for="asrEngine" style="flex-wrap:wrap">
+          <span>语音识别 ASR</span>
+          <select id="asrEngine" aria-describedby="asrEngineHint">
+            <option value="qwen3-asr">Qwen3-ASR</option>
+            <option value="zipformer-xl">Zipformer XL · 中文 / CPU</option>
+          </select>
+          <small id="asrEngineHint" style="flex-basis:100%">开始采集前选择</small>
+        </label>
         <a class="listener-qr" href="/listen" target="_blank" rel="noopener">
           <img src="/listen/qr.svg" alt="Scan to open the public live translation audio page" />
           <span><strong>Listen on your phone</strong><small>Scan for live translated audio</small></span>
@@ -2796,6 +2804,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   const inputSourceLabel = $("inputSourceLabel");
   const translationDirectionSelect = $("translationDirectionSelect");
   const translationDirectionLabel = $("translationDirectionLabel");
+  const asrEngine = $("asrEngine");
+  const asrEngineHint = $("asrEngineHint");
   const subtitleTopFontInput = $("subtitleTopFontInput");
   const subtitleBottomFontInput = $("subtitleBottomFontInput");
   const asrContextInput = $("asrContextInput");
@@ -2847,6 +2857,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   let inputSource = "mic";
   let translationDirection = "zh2en";
   let activeContextMetadata = null;
+  let asrEngineDescriptors = null;
+  let controlsLocked = false;
   const autoScrollRaf = new WeakMap();
   const scrollFollowState = {
     zh: { follow: true, autoScrolling: false },
@@ -2889,6 +2901,12 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
 
   (() => {
     applySubtitleFontSizes(readSubtitleFontConfig(), { persist: false, silent: true });
+  })();
+
+  (() => {
+    let initial = "qwen3-asr";
+    try { initial = localStorage.getItem("voxbridge_asr_engine") || initial; } catch (err) {}
+    applyAsrEngine(initial);
   })();
 
   (() => {
@@ -3056,7 +3074,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     const contextSuffix = started && started.asr_context_active
       ? ` · Context 已启用 · ${Number(started.asr_context_term_count || 0)} 个术语`
       : "";
-    return base + contextSuffix;
+    const engineSuffix = started && started.asr_engine === "zipformer-xl"
+      ? " · Zipformer XL" : " · Qwen3-ASR";
+    return base + engineSuffix + contextSuffix;
   }
 
   function normalizeTranslationDirection(raw){
@@ -3092,6 +3112,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   }
 
   function readAsrContextTerms(){
+    if (selectedAsrEngine() === "zipformer-xl") return [];
     const terms = parseAsrContextTerms(asrContextInput ? asrContextInput.value : "");
     const invalidIndex = terms.findIndex(asrContextTermHasSentencePunctuation);
     if (invalidIndex >= 0) {
@@ -3146,6 +3167,36 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     return normalizeTranslationDirection(translationDirectionSelect.value);
   }
 
+  function selectedAsrEngine(){
+    return asrEngine && asrEngine.value === "zipformer-xl" ? "zipformer-xl" : "qwen3-asr";
+  }
+
+  function syncAsrControls(){
+    if (!asrEngine) return;
+    const chinese = translationDirection === "zh2en";
+    const xl = asrEngineDescriptors && asrEngineDescriptors.find(item => item.id === "zipformer-xl");
+    const option = asrEngine.querySelector('option[value="zipformer-xl"]');
+    if (option) option.disabled = !chinese || (!!asrEngineDescriptors && !(xl && xl.available));
+    if (!chinese && selectedAsrEngine() === "zipformer-xl") {
+      asrEngine.value = "qwen3-asr";
+      try { localStorage.setItem("voxbridge_asr_engine", "qwen3-asr"); } catch (err) {}
+    }
+    asrEngine.disabled = controlsLocked;
+    const native = selectedAsrEngine() === "zipformer-xl";
+    if (asrContextInput) asrContextInput.disabled = controlsLocked || native;
+    if (asrEngineHint) {
+      asrEngineHint.textContent = !chinese ? "英文识别请使用 Qwen3-ASR" :
+        native ? (xl && !xl.available ? (xl.error || "XL 暂不可用，请选择 Qwen3-ASR") :
+          "中文原生流式 · 首次使用需加载 · 暂不使用 Context") : "开始采集前选择；停止后可切换";
+    }
+  }
+
+  function applyAsrEngine(value){
+    if (asrEngine) asrEngine.value = value === "zipformer-xl" ? value : "qwen3-asr";
+    syncAsrControls();
+    try { localStorage.setItem("voxbridge_asr_engine", selectedAsrEngine()); } catch (err) {}
+  }
+
   function applyTranslationDirection(direction, options = {}){
     const normalized = normalizeTranslationDirection(direction);
     const prev = translationDirection;
@@ -3156,6 +3207,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     if (translationDirectionLabel) {
       translationDirectionLabel.textContent = "翻译方向";
     }
+    syncAsrControls();
     try {
       localStorage.setItem("subtitle_translation_direction", normalized);
     } catch (err) {}
@@ -3262,19 +3314,22 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   }
 
   function lockUI(active){
+    controlsLocked = !!active;
     btnStart.disabled = active;
     btnStop.disabled = !active;
     if (inputSourceSelect) inputSourceSelect.disabled = active;
     if (translationDirectionSelect) translationDirectionSelect.disabled = active;
-    if (asrContextInput) asrContextInput.disabled = active;
+    syncAsrControls();
   }
 
   function lockUIFinishing(){
+    controlsLocked = true;
     btnStart.disabled = true;
     btnStop.disabled = true;
     if (inputSourceSelect) inputSourceSelect.disabled = true;
     if (translationDirectionSelect) translationDirectionSelect.disabled = true;
     if (asrContextInput) asrContextInput.disabled = true;
+    syncAsrControls();
   }
 
   function laneForContainer(container){
@@ -4406,6 +4461,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       return;
     }
     if (msg.type === "ready") {
+      if (Array.isArray(msg.asr_engines)) asrEngineDescriptors = msg.asr_engines;
+      syncAsrControls();
       const localDirectionBeforeStart = selectedTranslationDirection();
       if (msg.translation_direction) {
         const serverDirection = normalizeTranslationDirection(msg.translation_direction);
@@ -4422,8 +4479,18 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       setStatus("Connected / 已连接", "ok");
       return;
     }
+    if (msg.type === "asr_loading") {
+      setStatus("Loading Zipformer XL / 首次加载中文识别模型，请稍候", "warn");
+      return;
+    }
     if (msg.type === "started") {
+      if (selectedAsrEngine() === "zipformer-xl" && msg.asr_engine !== "zipformer-xl") {
+        rejectPendingStart(new Error("服务端未确认 Zipformer XL，请刷新页面或检查服务版本"));
+        return;
+      }
+      if (msg.asr_engine) applyAsrEngine(msg.asr_engine);
       activeContextMetadata = {
+        asr_engine: String(msg.asr_engine || "qwen3-asr"),
         asr_context_active: !!msg.asr_context_active,
         asr_context_term_count: Number(msg.asr_context_term_count || 0),
         asr_context_chars: Number(msg.asr_context_chars || 0),
@@ -4712,6 +4779,10 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     });
   }
 
+  if (asrEngine) {
+    asrEngine.addEventListener("change", () => applyAsrEngine(selectedAsrEngine()));
+  }
+
   if (inputSourceSelect) {
     inputSourceSelect.addEventListener("change", () => {
       const next = selectedInputSource();
@@ -4820,11 +4891,12 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         throw new Error("websocket is not open");
       }
-      const startedPromise = waitForStarted(10000);
+      const startedPromise = waitForStarted(selectedAsrEngine() === "zipformer-xl" ? 120000 : 10000);
       ws.send(
         JSON.stringify({
           type: "start",
           language: selectedAsrLanguage(),
+          asr_engine: selectedAsrEngine(),
           translation_direction: selectedTranslationDirection(),
           asr_context_terms: asrContextTerms,
         })
@@ -5083,6 +5155,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
           JSON.stringify({
             type: "start",
             language,
+            asr_engine: selectedAsrEngine(),
             translation_direction: selectedTranslationDirection(),
             asr_context_terms: asrContextTerms,
           })
