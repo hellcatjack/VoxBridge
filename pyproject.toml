@@ -19,6 +19,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+asr-zipformer = [
+  "sherpa-onnx==1.12.40",
+  "sherpa-onnx-core==1.12.40",
+]
 dev = [
   "pytest",
 ]
