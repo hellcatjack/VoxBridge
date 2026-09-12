@@ -115,4 +115,15 @@ cd /data/Qwen3-ASR/VoxBridge
 
 ## 上线验证边界
 
-代码与测试已在 AMD 仓库 main 上分阶段提交；本次不自动推送 GitHub。上线检查记录在完成部署后补充。没有登录后的生产 WebSocket 真音频证据前，不将离线/进程内探针等同于线上双引擎端到端验收。
+代码与测试已在 AMD 仓库 main 上分阶段提交；本次不自动推送 GitHub。主要提交为 `5f3c509`（模型适配器）、`4012bd2`（会话选路）、`f286966`（采集页）、`f2c2bf3`（测试及说明）。按用户明确选择，由当前助手顺序实施并自行复核，没有委派子助手。
+
+部署前确认没有 8024 已连接会话，且 `listener_count=0`、`producer_active=false`。新增用户级 `50-zipformer-xl.conf`，保留原有 `memory.conf` 与 `translation.conf`，重载 systemd 并重启原服务。
+
+上线后实际检查：
+
+- `voxbridge-8024.service` 为 active，PID `2670174`，`NRestarts=0`；翻译服务 active。
+- `/login` 与 `/listen` 均 HTTP 200；首页仍跳转登录，认证没有被关闭。
+- 运行进程读取到预期的 XL 模型目录；尚未选择 XL，Sherpa 原生库未映射，未在启动时抢先加载 XL。
+- live status 没有错误，采集者/听众均为空，积压队列为 0。
+
+**尚未完成：** 没有已登录的生产浏览器会话，因此尚未做线上 Qwen→XL→Qwen 真音频切换验收；已请求用户登录以便补测。不能将进程内真实 XL、真实 HY 探针或浏览器边界测试等同于该项验收，也未进行 iPhone 真机录音/朗读验收。
