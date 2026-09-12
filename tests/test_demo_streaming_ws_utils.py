@@ -2247,22 +2247,8 @@ def test_index_template_sends_context_in_microphone_and_replay_starts():
     assert "const asrContextTerms = readAsrContextTerms();" in INDEX_HTML_TEMPLATE
 
 
-def test_index_template_locks_context_during_start_active_and_finishing_states():
-    assert "if (asrContextInput) asrContextInput.disabled = active;" in INDEX_HTML_TEMPLATE
-    assert "if (asrContextInput) asrContextInput.disabled = true;" in INDEX_HTML_TEMPLATE
-    assert 'setControlBarHidden(false, "start_failed");' in INDEX_HTML_TEMPLATE
-
-
-def test_index_template_waits_for_started_before_capture_becomes_active():
-    assert "function waitForStarted" in INDEX_HTML_TEMPLATE
-    assert "resolvePendingStart(msg);" in INDEX_HTML_TEMPLATE
-    assert "rejectPendingStart(new Error(msg.message" in INDEX_HTML_TEMPLATE
-    assert "const startedPromise = waitForStarted(10000);" in INDEX_HTML_TEMPLATE
-    assert "const started = await startedPromise;" in INDEX_HTML_TEMPLATE
-    assert "await buildCaptureGraph();" in INDEX_HTML_TEMPLATE
-    assert INDEX_HTML_TEMPLATE.index(
-        "const started = await startedPromise;"
-    ) < INDEX_HTML_TEMPLATE.index("await buildCaptureGraph();")
+# Context locking and start acknowledgement ordering are exercised against
+# actual browser controls in test_main_page_asr_engine_browser.py.
 
 
 def test_index_template_uses_backend_context_limits_and_safe_status_metadata():

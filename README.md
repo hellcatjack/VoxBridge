@@ -1,11 +1,12 @@
 # VoxBridge
 
-VoxBridge 是一个面向会议、新闻和演讲场景的实时语音识别与双语字幕服务。浏览器负责采集音频和显示字幕，后端负责 Qwen3-ASR 流式状态、切段、句子稳定性和翻译调度。
+VoxBridge 是一个面向会议、新闻和演讲场景的实时语音识别与双语字幕服务。浏览器负责采集音频和显示字幕，后端负责 Qwen3-ASR 或 Zipformer XL 流式状态、切段、句子稳定性和翻译调度。
 
 ## 核心能力
 
 - 支持麦克风输入，以及浏览器“整屏共享 + 系统音频”输入。
 - 支持 `中文 -> 英文` 和 `英文 -> 中文`；启动后锁定方向，避免 ASR 语言与翻译方向漂移。
+- 采集前可选择 Qwen3-ASR（默认，中英文）或 Zipformer XL（中文，AMD CPU 原生流式）；同一服务内各会话独立选用引擎。
 - 每个 WebSocket 会话维护独立的 streaming state；VAD、硬时长轮转、最终 flush 和重叠处理均由后端负责。
 - 使用有界音频队列和背压机制，避免长时间会话无限积压。
 - 浏览器保留短停顿原始 PCM；确认超过 700 ms 的长静音时保留前 400 ms 低能量句尾、把其余静音压缩为有序控制事件，恢复时补送最近 400 ms pre-roll，后端仍独占 VAD、切段和固化决策。
@@ -24,7 +25,7 @@ Browser PCM + audio activity events
   -> WebSocket /ws
   -> bounded audio queue
   -> backend VAD / hard segment rotation
-  -> Qwen3-ASR streaming state
+  -> session-selected Qwen3-ASR or Zipformer XL streaming state
   -> sentence_id + revision
   -> OpenAI-compatible translation API
   -> bilingual subtitle rows
@@ -122,6 +123,51 @@ ss -lntp | rg ':8024'
 ```
 
 pre-roll 只缓存现有门控原本会跳过的音频：恢复推理时重放一次；若直接到达段落端点，则在 final 前作为有界尾音解码一次。`--silero-vad-rescue` 按整批累计语音证据阻止“前部语音、后部静音”的合并批次被整体跳过，但不覆盖能量 VAD 已确认的静音端点，也不直接提交文本；Silero 加载或推理失败只会产生 `silero_shadow_unavailable`，不会阻断 ASR、翻译或 TTS。
+
+## 切换语音识别引擎
+
+在翻译页面的「语音识别」中选择引擎，然后点击开始采集。正在启动、采集或停止收尾时不能切换；请等停止完成后再选择并重新开始。麦克风和系统声音使用同一套选择规则。
+
+| 项目 | Qwen3-ASR | Zipformer XL |
+| --- | --- | --- |
+| 适用方向 | 中文→英文、英文→中文 | 中文→英文 |
+| 运行位置 | 原有 vLLM / ROCm 配置 | AMD CPU，INT8，默认 2 线程 |
+| 模型加载 | 服务启动时加载，继续保留 | 第一次选择并启动时加载，以后复用 |
+| 专业术语 Context | 保留原有能力 | 本阶段禁用，不自动转换成热词 |
+| 默认行为 | 新浏览器默认选择 | 浏览器会记住用户明确选择 |
+
+切换到英文→中文时，页面会明确选择 Qwen；后端也会拒绝不兼容的 XL 请求。XL 加载失败会显示错误，不会暗中换用 Qwen。可停止后手动选择 Qwen 恢复原有识别方式。
+
+XL 复用原有 HY 翻译、字幕事件及 TTS/HLS/Listen 链路，不改变翻译提示词、朗读音色或 Auto 语速。由于模型通常不输出标点，连续中文使用约 32 个汉字的稳定前缀推进翻译，不必等到 45 秒硬切段；这不保证是完整语义句。圣经人名、地名仍可能识别错误，HY 也不能保证纠正识别错误。因此本阶段不将 XL 设为默认，也不承诺其英文译文质量优于 Qwen。
+
+### AMD 可选依赖与模型配置
+
+在现有 ROCm 环境中，仅安装这两个固定版本的包，不重新解析全部项目依赖：
+
+```bash
+/data/Qwen3-ASR/.venv/bin/python -m pip install --no-deps \
+  sherpa-onnx==1.12.40 sherpa-onnx-core==1.12.40
+```
+
+项目也声明了 `asr-zipformer` 可选依赖；生产环境优先使用上述精确安装方式，避免替换 Torch、Triton 或 vLLM。服务不会自动下载模型。模型目录必须包含 `encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx`、`tokens.txt`。
+
+当前 AMD 模型位置：
+
+```text
+/data/Qwen3-ASR/models/sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30
+```
+
+通过 `--zipformer-model-dir <目录>` 或环境变量 `VOXBRIDGE_ZIPFORMER_MODEL_DIR` 指定路径；可用 `--zipformer-num-threads 2` 指定线程数。用户级 systemd 示例见 [XL 配置](deploy/systemd/voxbridge-8024-zipformer.conf)，安装到现有服务的 drop-in 目录，不覆盖原有 unit、翻译或内存配置：
+
+```bash
+install -m 0644 deploy/systemd/voxbridge-8024-zipformer.conf \
+  /home/hellcat/.config/systemd/user/voxbridge-8024.service.d/50-zipformer-xl.conf
+systemctl --user daemon-reload
+# 确认没有正在进行的采集，再执行；重启会中断会话并需要重新登录。
+systemctl --user restart voxbridge-8024.service
+```
+
+不配置模型或缺少依赖时 Qwen 仍正常可用，XL 显示不可用。仅选择回 Qwen 不会卸载已加载的 XL；若要释放 XL 内存，在无现场采集时重启服务并不再启动 XL。AMD 实测首次加载约 1.6–1.7 秒；详细测量定义、结果和验证边界见 [双引擎集成验证报告](docs/benchmarks/2026-09-12-dual-asr-integration.md)。
 
 ## 翻译与 Context
 
