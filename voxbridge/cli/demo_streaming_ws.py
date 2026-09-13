@@ -2714,14 +2714,10 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
             <option value="en2zh">英文 -> 中文</option>
           </select>
         </label>
-        <label class="direction-select" for="asrEngine" style="flex-wrap:wrap">
+        <div class="direction-select" aria-label="语音识别引擎">
           <span>语音识别 ASR</span>
-          <select id="asrEngine" aria-describedby="asrEngineHint">
-            <option value="qwen3-asr">Qwen3-ASR</option>
-            <option value="zipformer-xl">Zipformer XL · 中文 / CPU</option>
-          </select>
-          <small id="asrEngineHint" style="flex-basis:100%">开始采集前选择</small>
-        </label>
+          <strong>Qwen3-ASR</strong>
+        </div>
         <a class="listener-qr" href="/listen" target="_blank" rel="noopener">
           <img src="/listen/qr.svg" alt="Scan to open the public live translation audio page" />
           <span><strong>Listen on your phone</strong><small>Scan for live translated audio</small></span>
@@ -3168,31 +3164,14 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   }
 
   function selectedAsrEngine(){
-    return asrEngine && asrEngine.value === "zipformer-xl" ? "zipformer-xl" : "qwen3-asr";
+    return "qwen3-asr";
   }
 
   function syncAsrControls(){
-    if (!asrEngine) return;
-    const chinese = translationDirection === "zh2en";
-    const xl = asrEngineDescriptors && asrEngineDescriptors.find(item => item.id === "zipformer-xl");
-    const option = asrEngine.querySelector('option[value="zipformer-xl"]');
-    if (option) option.disabled = !chinese || (!!asrEngineDescriptors && !(xl && xl.available));
-    if (!chinese && selectedAsrEngine() === "zipformer-xl") {
-      asrEngine.value = "qwen3-asr";
-      try { localStorage.setItem("voxbridge_asr_engine", "qwen3-asr"); } catch (err) {}
-    }
-    asrEngine.disabled = controlsLocked;
-    const native = selectedAsrEngine() === "zipformer-xl";
-    if (asrContextInput) asrContextInput.disabled = controlsLocked || native;
-    if (asrEngineHint) {
-      asrEngineHint.textContent = !chinese ? "英文识别请使用 Qwen3-ASR" :
-        native ? (xl && !xl.available ? (xl.error || "XL 暂不可用，请选择 Qwen3-ASR") :
-          "中文原生流式 · 首次使用需加载 · 暂不使用 Context") : "开始采集前选择；停止后可切换";
-    }
+    if (asrContextInput) asrContextInput.disabled = controlsLocked;
   }
 
   function applyAsrEngine(value){
-    if (asrEngine) asrEngine.value = value === "zipformer-xl" ? value : "qwen3-asr";
     syncAsrControls();
     try { localStorage.setItem("voxbridge_asr_engine", selectedAsrEngine()); } catch (err) {}
   }
@@ -12312,6 +12291,16 @@ def _create_app(
                     if msg_type == "start":
                         stats.start_msgs += 1
                         requested_engine_id = str(payload.get("asr_engine", "qwen3-asr"))
+                        # Product policy is enforced before registry dispatch, even
+                        # for stale pages and injected/nonstandard registries.
+                        if requested_engine_id != "qwen3-asr":
+                            message = (
+                                "Zipformer XL is disabled; refresh the page and use Qwen3-ASR"
+                                if requested_engine_id == "zipformer-xl"
+                                else f"Unknown ASR engine: {requested_engine_id}"
+                            )
+                            await _send_json({"type": "error", "message": message})
+                            continue
                         if (capture_started and not finished
                                 and requested_engine_id != engine_binding.id):
                             await _send_json({"type": "error", "message":
@@ -12355,12 +12344,6 @@ def _create_app(
                             continue
 
                         try:
-                            # Announce loading without falsely claiming capture has started.
-                            if requested_engine_id == "zipformer-xl":
-                                if requested_force_language != "Chinese":
-                                    raise ValueError("Zipformer XL supports Chinese only; select Qwen3-ASR for English")
-                                if asr_registry.describe()[1]["load_state"] != "ready":
-                                    await _send_json({"type": "asr_loading", "asr_engine": requested_engine_id})
                             requested_binding = await asyncio.to_thread(
                                 asr_registry.get, requested_engine_id, requested_force_language,
                             )

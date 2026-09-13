@@ -42,69 +42,63 @@ def install_transport(page, *, hold=False, fail=False, hold_final=False):
     }""", {"hold": hold, "fail": fail, "hold_final": hold_final})
 
 
-def test_choice_persists_and_qwen_context_is_preserved(main_page):
+def test_old_xl_preference_migrates_without_losing_context(main_page):
     page = main_page
-    assert page.locator("#asrEngine").input_value() == "qwen3-asr"
     page.locator("#asrContextInput").fill("尼希米记")
-    page.locator("#asrEngine").select_option("zipformer-xl")
-    assert page.locator("#asrContextInput").is_disabled()
-    assert page.evaluate("localStorage.getItem('voxbridge_asr_engine')") == "zipformer-xl"
+    page.evaluate("localStorage.setItem('voxbridge_asr_engine','zipformer-xl')")
     page.reload()
-    assert page.locator("#asrEngine").input_value() == "zipformer-xl"
-    page.locator("#asrEngine").select_option("qwen3-asr")
+    assert page.locator("select#asrEngine").count() == 0
+    assert page.evaluate("localStorage.getItem('voxbridge_asr_engine')") == "qwen3-asr"
     assert page.locator("#asrContextInput").is_enabled()
     assert page.locator("#asrContextInput").input_value() == "尼希米记"
 
 
-def test_english_direction_requires_qwen_and_unknown_saved_engine_defaults(main_page):
+def test_english_direction_and_unknown_saved_engine_keep_qwen(main_page):
     page = main_page
-    page.locator("#asrEngine").select_option("zipformer-xl")
     page.locator("#translationDirectionSelect").select_option("en2zh")
-    assert page.locator("#asrEngine").input_value() == "qwen3-asr"
-    assert page.locator("#asrEngine option[value='zipformer-xl']").evaluate("option => option.disabled")
     page.evaluate("localStorage.setItem('voxbridge_asr_engine','unknown')")
     page.reload()
-    assert page.locator("#asrEngine").input_value() == "qwen3-asr"
+    assert page.locator("select#asrEngine").count() == 0
+    assert page.locator("#translationDirectionSelect").input_value() == "en2zh"
+    assert page.evaluate("localStorage.getItem('voxbridge_asr_engine')") == "qwen3-asr"
 
 
 @pytest.mark.parametrize("source", ["mic", "system"])
-@pytest.mark.parametrize("engine", ["qwen3-asr", "zipformer-xl"])
-def test_capture_sends_selected_engine_and_locks_until_stop(main_page, source, engine):
+def test_capture_always_sends_qwen_and_locks_until_stop(main_page, source):
     page = main_page
     install_transport(page)
-    page.locator("#asrEngine").select_option(engine)
+    page.evaluate("localStorage.setItem('voxbridge_asr_engine','zipformer-xl')")
     page.locator("#inputSourceSelect").select_option(source)
     page.locator("#btnStart").click()
     page.wait_for_function("window.__starts.length === 1 && window.__subtitleDebug.getState().running")
-    assert page.evaluate("window.__starts[0].asr_engine") == engine
+    assert page.evaluate("window.__starts[0].asr_engine") == "qwen3-asr"
     assert page.evaluate("window.__starts[0].asr_context_terms") == []
-    assert page.locator("#asrEngine").is_disabled()
+    assert page.locator("select#asrEngine").count() == 0
     assert page.locator("#asrContextInput").is_disabled()
+    assert page.locator("#translationDirectionSelect").is_disabled()
     page.locator("#controlReveal").click()
     page.locator("#btnStop").click()
-    page.wait_for_function("!document.querySelector('#asrEngine').disabled")
-    assert page.locator("#asrContextInput").is_disabled() == (engine == "zipformer-xl")
+    page.wait_for_function("!document.querySelector('#asrContextInput').disabled")
+    assert page.locator("#asrContextInput").is_enabled()
 
 
-def test_loading_is_visible_and_failed_start_unlocks_selector(main_page):
+def test_failed_start_unlocks_context(main_page):
     page = main_page
     install_transport(page, hold=True, fail=True)
-    page.locator("#asrEngine").select_option("zipformer-xl")
     page.locator("#btnStart").click()
     page.wait_for_function("typeof window.__releaseStart === 'function'")
-    assert "Zipformer" in page.locator("#status").inner_text()
-    assert page.locator("#asrEngine").is_disabled()
+    assert page.locator("#asrContextInput").is_disabled()
     page.evaluate("window.__releaseStart()")
-    page.wait_for_function("!document.querySelector('#asrEngine').disabled")
+    page.wait_for_function("!document.querySelector('#asrContextInput').disabled")
     assert "XL load failed" in page.locator("#status").inner_text()
 
 
-def test_debug_pcm_path_also_sends_engine(main_page):
+def test_debug_pcm_path_also_sends_qwen(main_page):
     page = main_page
     install_transport(page)
-    page.locator("#asrEngine").select_option("zipformer-xl")
+    page.evaluate("localStorage.setItem('voxbridge_asr_engine','zipformer-xl')")
     page.evaluate("window.__subtitleDebug.streamPcm16Base64({base64:'AAAAAA==',timeoutMs:5000})")
-    assert page.evaluate("window.__starts[0].asr_engine") == "zipformer-xl"
+    assert page.evaluate("window.__starts[0].asr_engine") == "qwen3-asr"
 
 
 def test_qwen_controls_lock_during_start_active_and_finish_wait(main_page):
@@ -119,9 +113,9 @@ def test_qwen_controls_lock_during_start_active_and_finish_wait(main_page):
     page.locator("#controlReveal").click()
     page.locator("#btnStop").click()
     page.wait_for_function("typeof window.__releaseFinal === 'function'")
-    assert page.locator("#asrEngine").is_disabled()
+    assert page.locator("select#asrEngine").count() == 0
     assert page.locator("#asrContextInput").is_disabled()
     assert page.locator("#btnStart").is_disabled()
     page.evaluate("window.__releaseFinal()")
-    page.wait_for_function("!document.querySelector('#asrEngine').disabled")
+    page.wait_for_function("!document.querySelector('#asrContextInput').disabled")
     assert page.locator("#asrContextInput").is_enabled()

@@ -394,6 +394,12 @@ Control messages and backend events are UTF-8 JSON text messages.
 
 ### `start`
 
+Production ASR is Qwen-only. Omitted `asr_engine` defaults to `qwen3-asr`;
+explicit `qwen3-asr` is accepted. Requests for `zipformer-xl` return an
+`error` before any optional model loading, including from stale clients.
+The `ready.asr_engines` list advertises Qwen only. Old model-directory
+configuration cannot re-enable Zipformer.
+
 Starts or restarts one streaming session on the current WebSocket connection.
 The backend resets ASR state, subtitle state, text pool state, pending
 translations, alignment counters, and audio queues.
