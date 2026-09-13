@@ -56,6 +56,7 @@ from voxbridge.streaming.context_schedule import (
     normalize_session_context_terms,
 )
 from voxbridge.streaming.segment_policy import SegmentPolicy
+from voxbridge.streaming.submission_policy import DecodeObservation, PendingClausePolicy, StableCandidate
 from voxbridge.streaming.text_pool import dedup_segment_join, trim_prefix_overlap
 from voxbridge.streaming.vad_support import AudioPreRollBuffer, create_silero_onnx_observer
 from voxbridge.tts.broadcast import (
@@ -6253,6 +6254,14 @@ def _create_app(
             0,
             int(getattr(args, "stable_clause_target_latin_words", 24)),
         )
+        qwen_submission_mode = str(getattr(args, "qwen_submission_mode", "off"))
+        qwen_clause_policy = PendingClausePolicy(
+            target=stable_clause_target_cjk_chars,
+            aged_target=int(getattr(args, "qwen_submission_target_cjk_chars", 24)),
+            budget_sec=float(getattr(args, "qwen_submission_budget_sec", 8.0)),
+        )
+        qwen_observation = DecodeObservation()
+        qwen_candidates: Dict[int, StableCandidate] = {}
 
         def _split_subtitle_units(text: str) -> Tuple[List[str], str]:
             units, tail = _split_translation_units_and_tail(
@@ -9532,6 +9541,8 @@ def _create_app(
             _reset_completed_candidate_cursor()
             _reset_early_translation_holdback_state()
             native_prefix_gate.clear()
+            qwen_clause_policy.reset(keep_pending_age=True)
+            qwen_candidates.clear()
 
             overlap_audio = np.zeros((0,), dtype=np.float32)
             local_audio_accum = getattr(local_state, "audio_accum", None)
@@ -9732,6 +9743,35 @@ def _create_app(
             boundary_anchor_before = str(getattr(subtitle_state, "boundary_anchor_text", "") or "").strip()
             effective_full_text = _compose_effective_text_for_commit(full_text, seq_no)
             completed, tail = _split_subtitle_units(effective_full_text)
+            qwen_now = time.monotonic()
+            qwen_scoped = (
+                qwen_submission_mode in {"shadow", "adaptive"}
+                and engine_binding.id == "qwen3-asr"
+                and translation_runtime.direction == "zh2en"
+                and (session_force_language or language) == "Chinese"
+                and stable_clause_target_cjk_chars > 0
+            )
+            qwen_chunk = getattr(state, "chunk_id", None)
+            qwen_evidence_available = type(qwen_chunk) is int and qwen_chunk > 0
+            qwen_adaptive = qwen_scoped and qwen_submission_mode == "adaptive" and qwen_evidence_available
+            qwen_decision = None
+            qwen_new_observation = False
+            if qwen_scoped:
+                qwen_new_observation = qwen_observation.observe(
+                    int(getattr(segment_runtime, "id", 0)), qwen_chunk,
+                    effective_full_text, qwen_now,
+                )
+                qwen_decision = qwen_clause_policy.split(
+                    effective_full_text,
+                    list(subtitle_state.candidate_texts[:subtitle_state.processed_completed_count]),
+                    now=qwen_now,
+                    splitter=lambda text, target: _split_translation_units_and_tail(
+                        text, target_cjk_chars=target,
+                        target_latin_words=stable_clause_target_latin_words,
+                    ),
+                )
+                if qwen_adaptive and not canonical_segment_correction:
+                    completed, tail = qwen_decision.units, qwen_decision.tail
             if commit_tail_always and not force_tail and tail:
                 tail_text = str(tail or "").strip()
                 if tail_text:
@@ -9914,6 +9954,16 @@ def _create_app(
                 int(carry_overlap_skip),
             )
 
+            if qwen_scoped:
+                qwen_units = completed if qwen_adaptive else qwen_decision.units
+                for index in list(qwen_candidates):
+                    if index < effective_committed_count or index >= len(qwen_units):
+                        del qwen_candidates[index]
+                for index in range(effective_committed_count, len(qwen_units)):
+                    candidate_evidence = qwen_candidates.setdefault(index, StableCandidate())
+                    if qwen_evidence_available:
+                        candidate_evidence.observe(qwen_units[index], qwen_observation.key, qwen_now)
+
             ready_end = effective_committed_count
             if force_tail or commit_all_completed:
                 ready_end = len(completed)
@@ -9970,6 +10020,10 @@ def _create_app(
                     now_mono - float(getattr(subtitle_state, "early_holdback_since", now_mono) or now_mono),
                 )
                 stable_hits = int(getattr(subtitle_state, "early_holdback_hits", 0) or 0)
+                if qwen_adaptive:
+                    evidence = qwen_candidates.get(int(ready_end))
+                    stable_hits = evidence.hits if evidence else 0
+                    stable_sec = evidence.age(qwen_now) if evidence else 0.0
                 early_translation_stable_age_ms = int(stable_sec * 1000.0)
                 early_translation_terminal_first_seen_ms = int(
                     getattr(subtitle_state, "early_holdback_first_seen_ms", 0) or 0
@@ -10072,6 +10126,13 @@ def _create_app(
                     completed, effective_committed_count, ready_end,
                     seq=seq_no, now=time.monotonic(),
                 )
+            if qwen_adaptive and not force_tail and not commit_all_completed:
+                for index in range(effective_committed_count, ready_end):
+                    evidence = qwen_candidates.get(index)
+                    if (evidence is None or evidence.hits < early_translation_stable_hits
+                            or evidence.age(qwen_now) < early_translation_stable_sec):
+                        ready_end = index
+                        break
 
             short_english_slice_fragment_held = False
             short_english_slice_fragment_index = -1
@@ -10140,6 +10201,29 @@ def _create_app(
                     break
 
             ready_new_commits = max(0, int(ready_end - effective_committed_count))
+            if qwen_scoped:
+                first_evidence = qwen_candidates.get(effective_committed_count)
+                _trace_event(
+                    "qwen_submission_observation", seq=seq_no,
+                    mode=qwen_submission_mode, adaptive_applied=bool(qwen_adaptive),
+                    evidence_available=bool(qwen_evidence_available),
+                    new_decoder_observation=bool(qwen_new_observation),
+                    actual_decodes=qwen_observation.actual_decodes,
+                    observed_hypotheses=qwen_observation.hypotheses,
+                    decoder_chunk_id=qwen_chunk if qwen_evidence_available else None,
+                    pending_age_ms=round(qwen_decision.pending_age_sec * 1000),
+                    smaller_target=bool(qwen_decision.used_small_target),
+                    prefix_matched=bool(qwen_decision.prefix_matched),
+                    candidate_hits=first_evidence.hits if first_evidence else 0,
+                    candidate_age_ms=round(first_evidence.age(qwen_now) * 1000) if first_evidence else 0,
+                    candidate_count=len(qwen_decision.units),
+                    ready_new_commits=ready_new_commits,
+                    wait_reason=("source_revision" if not qwen_decision.prefix_matched else
+                        "no_boundary" if len(qwen_decision.units) <= effective_committed_count else
+                        "rollback_window" if stable_clause_rollback_waiting or (early_translation_waiting and not early_translation_rollback_safe) else
+                        "hard_cut_boundary" if hard_cut_boundary_commit_wait else
+                        "agreement_or_age" if not ready_new_commits else "ready"),
+                )
             suppressed_new_commits = max(0, int(len(completed) - ready_end))
             completed_underflow = max(0, int(prev_completed_count - len(completed)))
             prev_completed_joined = _join_segments([str(seg or "").strip() for seg in subtitle_state.prev_completed_sentences])
@@ -11623,7 +11707,22 @@ def _create_app(
 
                 if use_vllm_streaming:
                     async with infer_lock:
+                        decode_chunk_before = getattr(local_state, "chunk_id", None)
+                        decode_started = time.monotonic()
                         await asyncio.to_thread(asr.streaming_transcribe, wav, local_state)
+                        decode_call_ms = (time.monotonic() - decode_started) * 1000
+                        decode_chunk_after = getattr(local_state, "chunk_id", None)
+                        if qwen_submission_mode != "off" and session_force_language == "Chinese":
+                            decode_evidence = type(decode_chunk_before) is int and type(decode_chunk_after) is int
+                            decode_advance = max(0, decode_chunk_after - decode_chunk_before) if decode_evidence else None
+                            _trace_event(
+                                "qwen_decoder_call", evidence_available=decode_evidence,
+                                actual_decode_advance=decode_advance,
+                                batch_decode_ms=round(decode_call_ms, 3) if decode_advance else 0.0,
+                                call_ms=round(decode_call_ms, 3),
+                                buffered_audio_ms=round(len(getattr(local_state, "buffer", [])) * 1000 / SAMPLE_RATE),
+                                window_audio_ms=round(len(getattr(local_state, "audio_accum", [])) * 1000 / SAMPLE_RATE),
+                            )
                         local_state._voxbridge_stream_decode_count = int(
                             getattr(local_state, "_voxbridge_stream_decode_count", 0) or 0
                         ) + 1
@@ -12414,6 +12513,9 @@ def _create_app(
                             )
                             capture_started = True
                             native_prefix_gate.clear()
+                            qwen_clause_policy.reset()
+                            qwen_observation = DecodeObservation()
+                            qwen_candidates.clear()
                             session_force_language = requested_force_language
                             session_context_terms = requested_context_terms
                             finish_mode = "stop"
@@ -12821,8 +12923,8 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="VoxBridge Streaming Web Demo (HTTPS + WebSocket)")
     p.add_argument("--asr-model-path", default="Qwen/Qwen3-ASR-0.6B", help="Model name or local path")
     p.add_argument("--backend", default="vllm", choices=["transformers", "vllm"], help="Inference backend")
-    p.add_argument("--zipformer-model-dir", default=os.environ.get("VOXBRIDGE_ZIPFORMER_MODEL_DIR", ""), help="Optional native streaming Chinese Zipformer XL model directory (lazy loaded)")
-    p.add_argument("--zipformer-num-threads", type=int, default=2, help="CPU threads for Zipformer XL (default: 2)")
+    p.add_argument("--zipformer-model-dir", default="", help="Legacy ignored option; Zipformer is disabled")
+    p.add_argument("--zipformer-num-threads", type=int, default=2, help="Legacy ignored option; Zipformer is disabled")
     p.add_argument("--host", default="0.0.0.0", help="Bind host")
     p.add_argument("--port", type=int, default=8024, help="Bind port")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.8, help="vLLM GPU memory utilization")
@@ -13012,6 +13114,12 @@ def parse_args() -> argparse.Namespace:
         default=32,
         help="Target CJK length before a rollback-safe comma/semicolon/colon subtitle unit may be committed; 0 disables",
     )
+    p.add_argument("--qwen-submission-mode", choices=("off", "shadow", "adaptive"), default="off",
+                   help="Local Chinese Qwen pending-clause policy; shadow records decisions only")
+    p.add_argument("--qwen-submission-budget-sec", type=_non_negative_float_arg, default=8.0,
+                   help="Pending-text age before searching a smaller punctuation boundary")
+    p.add_argument("--qwen-submission-target-cjk-chars", type=_positive_int_arg, default=24,
+                   help="Aged pending-clause target; never a fixed character cut")
     p.add_argument(
         "--stable-clause-target-latin-words",
         type=int,

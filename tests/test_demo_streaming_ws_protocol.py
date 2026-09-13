@@ -22,6 +22,101 @@ from voxbridge.tts.kokoro_onnx import SynthesizedAudio
 from voxbridge.streaming.vad_support import SileroShadowObserver
 
 
+@pytest.mark.parametrize("mode,direction,expected_call", [
+    ("adaptive", "zh2en", 5), ("shadow", "zh2en", 2),
+    ("off", "zh2en", 2), ("adaptive", "en2zh", 2),
+])
+def test_qwen_submission_counts_decodes_not_buffered_calls(tmp_path, mode, direction, expected_call):
+    sentence = "这是一个已经稳定完成并且长度足够的句子。"
+    chunks = [1, 1, 1, 4, 4, 5]
+
+    class SDKLikeASR(_FakeASR):
+        def init_streaming_state(self, **kwargs):
+            state = super().init_streaming_state(**kwargs)
+            state.chunk_id = 0
+            state.calls = 0
+            state.buffer = np.zeros(0, dtype=np.float32)
+            return state
+
+        def streaming_transcribe(self, wav, state):
+            state.chunk_id = chunks[state.calls]
+            state.calls += 1
+            state.language = "Chinese" if direction == "zh2en" else "English"
+            state.text = sentence + "后续内容正在生成"
+            return state
+
+    args = _args()
+    args.qwen_submission_mode = mode
+    args.qwen_submission_budget_sec = 8.0
+    args.early_translation_stable_sec = 0
+    args.early_translation_stable_hits = 3
+    args.subtitle_trace_log = True
+    args.subtitle_trace_log_file = str(tmp_path / "decoder-evidence.jsonl")
+    app = _create_app(args, SDKLikeASR())
+    commits = []
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "start", "translation_direction": direction})
+        _receive_until_type(ws, "started")
+        for call in range(6):
+            ws.send_bytes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
+            while True:
+                event = ws.receive_json()
+                if event.get("type") == "sentence_committed":
+                    commits.append((call, event["text"]))
+                if event.get("type") == "partial":
+                    break
+    assert commits == [(expected_call, sentence)]
+    if mode != "off" and direction == "zh2en":
+        rows = [json.loads(line) for line in Path(args.subtitle_trace_log_file).read_text().splitlines()]
+        evidence = [row for row in rows if row.get("event") == "qwen_submission_observation"]
+        assert evidence[-1]["actual_decodes"] == 5
+        assert evidence[-1]["observed_hypotheses"] == 3
+
+
+@pytest.mark.parametrize("lookahead,expected_partial", [("后面的内容还在继续增长", True), ("后续", False)])
+def test_qwen_aged_clause_keeps_rollback_and_stop_drains(tmp_path, lookahead, expected_partial):
+    clause = "我们今天一起思想圣经当中的教导并且学习如何彼此相爱，"
+
+    class SDKLikeASR(_FakeASR):
+        def init_streaming_state(self, **kwargs):
+            state = super().init_streaming_state(**kwargs)
+            state.chunk_id = 0
+            return state
+
+        def streaming_transcribe(self, wav, state):
+            state.chunk_id += 1
+            state.language, state.text = "Chinese", clause + lookahead
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            return state
+
+    args = _args()
+    args.qwen_submission_mode = "adaptive"
+    args.qwen_submission_budget_sec = 0.0
+    args.qwen_submission_target_cjk_chars = 24
+    args.early_translation_stable_sec = 0
+    args.early_translation_stable_hits = 3
+    app = _create_app(args, SDKLikeASR())
+    events = []
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        for _ in range(4):
+            ws.send_bytes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
+            while True:
+                event = ws.receive_json()
+                events.append(event)
+                if event.get("type") == "partial":
+                    break
+        commits = [e["text"] for e in events if e.get("type") == "sentence_committed"]
+        assert commits == ([clause] if expected_partial else [])
+        ws.send_json({"type": "finish", "mode": "stop"})
+        final_events = _collect_through_final(ws)
+    final = next(e for e in final_events if e.get("type") == "final")
+    assert clause + lookahead in final["text"]
+
+
 class _FakeTokenizer:
     def encode(self, text, add_special_tokens=False):
         del add_special_tokens
