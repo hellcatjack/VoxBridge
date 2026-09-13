@@ -1,5 +1,31 @@
 # Security Scan Report
 
+## 2026-09-12 main handoff
+
+Scope: 13 unpublished commits ending at `e6d678b`, plus the documentation-only
+handoff update. These checks do not constitute a complete security audit.
+
+- Inspected each unpublished commit diff for high-confidence private-key,
+  GitHub-token, AWS-access-key and API-key formats: no matches.
+- Checked changed paths for environment files, keys, runtime traces, recordings,
+  model weights and archives: none are part of the intended publication.
+- Whitespace and edited-document local-link checks passed. The complete test
+  suite passed (721 tests / 196.40 seconds), as did the separate release-document
+  checks (14 tests).
+- Benchmark and design records contain local deployment identifiers, paths and
+  short recognition examples for reproducibility. They are documentation, not
+  raw session-log uploads; the public README, changelog, API and deployment guide
+  retain their separate portable-document checks.
+- Unlike the older release below, this main history includes selected tracked
+  `docs/superpowers/specs/` records. The ignore rule does not remove documents
+  already tracked by Git. Other ignored local notes and private runtime backups
+  are not staged or published.
+- Only `main` and the existing `pre-qwen-long-speech-20260912` rollback tag are in
+  scope. The tag annotation identifies a private backup path but does not contain
+  that backup or its service configuration.
+
+## Historical 2026-08-10 release scan
+
 Date: 2026-08-10
 
 Release: unreleased changes after `v0.2.0`

@@ -4,7 +4,7 @@
 
 ## 回退与范围
 
-- 修改前的 annotated tag：`pre-qwen-long-speech-20260912`，指向 `2cd2606d07ac8afc322e098fd29d01391576fa2d`，尚未推送。
+- 修改前的 annotated tag：`pre-qwen-long-speech-20260912`，指向 `2cd2606d07ac8afc322e098fd29d01391576fa2d`；本阶段验收时尚未推送，后续主线发布见[归档说明](../releases/2026-09-12-main-handoff.md)。
 - 代码和用户级服务配置已私下备份。备份目录权限为 0700。
 - `b899fa2` 是 Qwen-only 恢复点。回退长句策略时应保留这个版本之后的 Zipformer 禁用，不能直接恢复旧 tag 而重新启用 XL。
 - Web 仍是 8024；HY 使用同一 AMD 主机原有的 8001 接口。所有 Python 使用项目原有 venv，没有修改 ROCm、Torch、vLLM、NumPy 或 TTS 依赖。
@@ -120,7 +120,7 @@
 - 主服务组内存快照从 4,436,406,272 变为 2,872,225,792 字节，任务数 352→308。这是重启前后不同缓存状态的快照，不是 XL 独占资源的精确测量。
 - `memory.conf` 与 `translation.conf` 的 SHA-256 前后完全一致。ASR 45 秒窗口、0.6 秒块、4 个初始 unfixed chunk、5-token 回滚仍保持原配置。
 
-回退诊断：将本服务 drop-in 的 `VOXBRIDGE_QWEN_SUBMISSION_MODE` 改为 `off`，在空闲时 daemon-reload 并重启，保留 Qwen-only 与离线配置。完整开发前 tag 仍为 `pre-qwen-long-speech-20260912`；若确需代码回退且必须保持 XL 禁用，使用 `b899fa2` 或本轮之后的 Qwen-only 提交，而非盲目恢复该旧 tag。所有提交和 tag 均仅保存在 AMD 仓库，未推送 GitHub。
+回退诊断：将本服务 drop-in 的 `VOXBRIDGE_QWEN_SUBMISSION_MODE` 改为 `off`，在空闲时 daemon-reload 并重启，保留 Qwen-only 与离线配置。完整开发前 tag 仍为 `pre-qwen-long-speech-20260912`；若确需代码回退且必须保持 XL 禁用，使用 `b899fa2` 或本轮之后的 Qwen-only 提交，而非盲目恢复该旧 tag。本阶段验收时，所有提交和 tag 均仅保存在 AMD 仓库；后续 GitHub 发布独立记录，不改变这里的实验结论。
 
 ## 未启用与验收边界
 

@@ -16,10 +16,12 @@ All notable public changes to VoxBridge are documented here.
   off/shadow modes. Smaller adaptive clauses remain benchmark-only after real
   audio exposed cross-segment duplication; that adaptive policy remains disabled.
 
-- Hardened shared HLS listening with end-to-end translated-audio backlog,
-  per-device Auto speed control, playhead-aligned captions, and recoverable
-  historical-silence compaction that cannot permanently strand playback in a
-  buffering state.
+- Hardened shared HLS listening with shared unpublished translated-audio backlog,
+  server-side global Auto speed control, playhead-aligned captions, and guarded
+  historical-silence compaction. Browsers consume the same audio at media rate
+  1.0x; device buffering and playhead positions remain independent. Compaction
+  requires available next-speech metadata and a safe media target; it cannot
+  remove a wait for speech that has not yet been published.
 - Coupled the Q8_0 llama.cpp translation API to the VoxBridge user service with
   PID supervision, model-aware readiness checking, ordered startup, and
   propagated stop/restart operations.
@@ -110,6 +112,10 @@ All notable public changes to VoxBridge are documented here.
 
 ### Added
 
+- Added a [main-branch handoff record](docs/releases/2026-09-12-main-handoff.md)
+  for the local Qwen-only deployment, guarded endpoint fix, deferred experimental
+  adaptation, and unchanged listener behavior. The latest macOS Chrome user
+  observation is not presented as an iPhone playback verification.
 - Added a public, English-only PCCS listener that always fits one viewport, plus
   a static QR on the authenticated main page for the fixed church listening URL.
 - Added a default 128-lease cap to public HLS bearer capabilities while retaining
