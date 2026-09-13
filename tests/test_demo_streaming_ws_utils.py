@@ -48,6 +48,21 @@ from voxbridge.cli.demo_streaming_ws import (
 )
 
 
+@pytest.mark.parametrize("text", [
+    "我们也需要。", "下一队再从。", "以斯拉率领百姓往。", "来献给神，让神来。",
+])
+def test_chinese_endpoint_detects_dependent_endings(text):
+    assert demo_streaming_ws._qwen_cjk_endpoint_defer_reason(text) == "dependent_ending"
+
+
+@pytest.mark.parametrize("text", [
+    "我们需要明白，圣洁是先于喜乐的。", "我们必须顺从。", "这就是交往。",
+    "请大家积极参与。", "因为时间不够，他来不及。", "We should continue.", "",
+])
+def test_chinese_endpoint_does_not_hold_complete_compounds_or_english(text):
+    assert demo_streaming_ws._qwen_cjk_endpoint_defer_reason(text) == ""
+
+
 def test_ordered_tts_transition_serializes_drain_and_whole_batch_publication():
     async def scenario():
         buffer = RevisionStableTTSBuffer(stable_sec=0.0)

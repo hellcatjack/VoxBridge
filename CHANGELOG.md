@@ -6,11 +6,15 @@ All notable public changes to VoxBridge are documented here.
 
 ### Fixed
 
+- Measure consecutive VAD silence and cancel energy-only endpoints when Silero
+  confirms resumed speech. Keep unfinished Chinese Qwen endings in the same
+  decoder state across short pauses; sustained silence and Stop still finalize.
+  Independently verified whole-segment corrections retain prompt publication.
 - Disabled Zipformer switching in capture UI and rejected legacy XL requests
   before model loading; retained offline research assets and adapter tests.
 - Added local Chinese Qwen decoder/pending-text diagnostics with production
   off/shadow modes. Smaller adaptive clauses remain benchmark-only after real
-  audio exposed cross-segment duplication; production segmentation is unchanged.
+  audio exposed cross-segment duplication; that adaptive policy remains disabled.
 
 - Hardened shared HLS listening with end-to-end translated-audio backlog,
   per-device Auto speed control, playhead-aligned captions, and recoverable
@@ -23,7 +27,8 @@ All notable public changes to VoxBridge are documented here.
   decode gate by adding an opt-in Silero decode rescue that cannot cut segments
   or commit text. Rescue now uses accumulated evidence across a coalesced batch,
   so speech at the beginning is retained even when trailing silence lowers the
-  batch mean, while the existing energy-VAD endpoint remains authoritative.
+  batch mean. Confirmed speech at the end of a batch now vetoes an energy-only
+  endpoint; trailing silence still uses the existing VAD endpoint thresholds.
 - Replaced hard-overflow PCM deletion with bounded WebSocket ingress waiting;
   temporary inference and segment-finalization stalls now apply transport
   backpressure instead of removing spoken audio.

@@ -1488,6 +1488,32 @@ def _strip_terminal_boundary_for_continuation(text: str) -> str:
     return src[: int(start)].strip()
 
 
+def _qwen_cjk_endpoint_defer_reason(text: str, previous_text: str = "") -> str:
+    """Conservative endpoint guard, not a general Chinese sentence parser.
+
+    An acoustic pause cannot complete a dependent ending or establish a newly
+    decoded short suffix. Keep the existing decoder context in those cases;
+    sustained silence and explicit stop still provide bounded finalization.
+    """
+    if not _has_cjk(text):
+        return ""
+    bare = str(text or "").strip().rstrip("。！？!?…，,；;：: \"'”’）)]】》")
+    dependent = (
+        r"(?<![顺服遵听随])从|(?<![既以过来向交往])往|(?<![方朝走倾导意志])向|"
+        r"把|(?<!棉)被|(?<![谦退忍礼])让|(?<![参给授])与|(?<![普波触涉不])及|"
+        r"因为|由于|为了|包括|例如|比如|以及|如果|虽然|无论|不管|"
+        r"总共有|需要|必须|能够|想要|将要|取决于|关于|对于|至于|"
+        r"(?:让|使)[^，。！？!?]{1,12}来"
+    )
+    if re.search(rf"(?:{dependent})$", bare):
+        return "dependent_ending"
+    previous = re.sub(r"[\W_]+", "", str(previous_text or ""))
+    current = re.sub(r"[\W_]+", "", str(text or ""))
+    if previous and current.startswith(previous) and 0 < len(current) - len(previous) <= 4:
+        return "new_tail_suffix"
+    return ""
+
+
 def _trace_preview(text: str, max_chars: int = 72) -> str:
     src = str(text or "").strip()
     if not src or max_chars <= 0:
@@ -6989,6 +7015,7 @@ def _create_app(
 
             local_state._voxbridge_segment_final_redecode_validated = False
             local_state._voxbridge_segment_final_redecode_applied = False
+            local_state._voxbridge_endpoint_verified_text = ""
             context = (
                 str(getattr(local_state, "_voxbridge_final_context", "") or "")
                 if legacy_context_redecode
@@ -7067,6 +7094,7 @@ def _create_app(
                     previous_text
                 ):
                     local_state._voxbridge_segment_final_redecode_validated = True
+                    local_state._voxbridge_endpoint_verified_text = previous_text
                     _trace_event(
                         (
                             f"{event_prefix}_done"
@@ -8723,7 +8751,9 @@ def _create_app(
                         backend_vad.silence_ms = float(backend_vad.silence_ms) + frame_ms
                     else:
                         backend_vad.segment_active_ms = float(backend_vad.segment_active_ms) + frame_ms
-                        backend_vad.silence_ms = max(0.0, float(backend_vad.silence_ms) - frame_ms * 0.5)
+                        # Endpoints measure consecutive silence, not a decaying
+                        # silence debt that can survive into the next word.
+                        backend_vad.silence_ms = 0.0
 
             since_last_cut_ms = (time.monotonic() - float(backend_vad.last_cut_at)) * 1000.0
             can_cut = bool(
@@ -8753,6 +8783,14 @@ def _create_app(
                 return True
             if force:
                 return True
+            if engine_binding.id == "qwen3-asr" and translation_runtime.direction == "zh2en":
+                provisional = str(getattr(state, "_voxbridge_vad_provisional_text", "") or "")
+                if _qwen_cjk_endpoint_defer_reason(snapshot) or (
+                    provisional
+                    and _normalize_sentence_for_duplicate_compare(snapshot)
+                    == _normalize_sentence_for_duplicate_compare(provisional)
+                ):
+                    return False
             if bool(re.search(r"[。！？!?…]+[\"'”’)\]）】》]*$", snapshot)):
                 return True
             idle_ms = (time.monotonic() - float(last_text_advance_at)) * 1000.0
@@ -9356,6 +9394,36 @@ def _create_app(
                         previous_completed_count=int(previous_effective_count),
                         corrected_completed_count=int(corrected_effective_count),
                     )
+            if (
+                reason == "vad_silence"
+                and not force_finalize
+                and engine_binding.id == "qwen3-asr"
+                and translation_runtime.direction == "zh2en"
+            ):
+                defer_reason = _qwen_cjk_endpoint_defer_reason(
+                    final_text,
+                    # A separately validated whole-segment correction is not
+                    # an unconfirmed SDK buffer suffix. Still check its grammar.
+                    "" if (
+                        context_final_applied
+                        or final_text == getattr(local_state, "_voxbridge_endpoint_verified_text", "")
+                    ) else snapshot_text,
+                )
+                if defer_reason:
+                    # finish_streaming_transcribe only flushes Qwen's buffer;
+                    # the same state can consume more audio. Do not rotate it
+                    # or publish an unconfirmed terminal word as a sentence.
+                    local_state._voxbridge_vad_provisional_text = final_text
+                    _track_text_progress(final_text)
+                    _trace_event(
+                        "segment_finalize_deferred",
+                        reason=defer_reason,
+                        segment_id=int(segment_runtime.id),
+                        seq=int(seq),
+                        text_chars=len(final_text),
+                        silence_ms=int(backend_vad.silence_ms),
+                    )
+                    return False
             punct_cut_carry_text = ""
             punct_cut_resolved_end = 0
             if str(reason or "") == "punct_timeout_cut" and int(cut_boundary_end or 0) > 0 and raw_final_text:
@@ -11586,6 +11654,24 @@ def _create_app(
                                     round(float(vad_signal.get("silence_ms", 0.0) or 0.0))
                                 ),
                             )
+                        if (
+                            silero_rescue_enabled
+                            and shadow.is_speech
+                            and float(shadow.mean_probability or 0.0) >= silero_shadow_threshold
+                        ):
+                            # Rescue must also cancel an energy-only endpoint.
+                            # Do not veto a batch ending in silence merely
+                            # because its earlier frames contained speech.
+                            previous_silence_ms = float(backend_vad.silence_ms)
+                            backend_vad.silence_ms = 0.0
+                            vad_signal.update(candidate=False, force=False, silence_ms=0.0)
+                            if previous_silence_ms >= vad_silence_trigger_ms:
+                                _trace_event(
+                                    "silero_endpoint_veto",
+                                    previous_silence_ms=int(previous_silence_ms),
+                                    probability=round(float(shadow.last_probability or 0.0), 4),
+                                    mean_probability=round(float(shadow.mean_probability or 0.0), 4),
+                                )
                         if bool(context_resume_guard.active):
                             shadow_confirms_speech = bool(
                                 rescue_decode

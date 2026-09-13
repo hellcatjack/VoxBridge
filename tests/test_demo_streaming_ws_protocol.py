@@ -386,6 +386,195 @@ def test_ws_client_silence_span_never_enters_asr(monkeypatch, tmp_path):
     assert silence_rows[0]["context_guard_active"] is True
 
 
+def test_ws_resumed_speech_cancels_previous_silence_endpoint(tmp_path):
+    class ResumingASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            state.audio_accum = np.concatenate((state.audio_accum, wav))
+            state.language = "Chinese"
+            state.text = (
+                "来献给神，让神来"
+                if state.audio_accum.size <= 6400
+                else "来献给神，让神来保护他们。"
+            )
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            self.finish_calls += 1
+            return state
+
+    args = _args()
+    args.vad_silence_sec = 0.7
+    args.vad_force_cut_sec = 1.8
+    args.vad_min_slice_sec = 0.5
+    args.vad_min_active_sec = 0.2
+    args.backend_cut_stable_sec = 10.0
+    args.final_redecode_on_stop = False
+    args.subtitle_trace_log = True
+    args.subtitle_trace_log_file = str(tmp_path / "resumed-speech.jsonl")
+    asr = ResumingASR()
+    with TestClient(_create_app(args, asr)).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_bytes(np.full(6400, 20000, dtype="<i2").tobytes())
+        _receive_until_type(ws, "partial")
+        time.sleep(0.55)  # Let the real endpoint minimum age elapse.
+        ws.send_json({"type": "audio_silence", "duration_ms": 900,
+                      "capture_sample_index": 20800})
+        ws.send_bytes(np.full(3200, 20000, dtype="<i2").tobytes())
+        _receive_until_type(ws, "partial")
+        ws.send_json({"type": "finish", "mode": "stop"})
+        _collect_through_final(ws)
+    rows = [json.loads(line) for line in Path(args.subtitle_trace_log_file).read_text().splitlines()]
+    assert any(row.get("event") == "client_silence_applied" for row in rows)
+    assert not [row for row in rows if row.get("event") == "segment_cut_decision"]
+    assert len(asr.init_calls) == 1
+
+
+@pytest.mark.parametrize("prior,finalized,continuation", [
+    ("来献给神，让神来。", "来献给神，让神来。", "来献给神，让神来保护他们。"),
+    ("他们分成两队，再从。", "他们分成两队，再从。", "他们分成两队，再从城墙两边出发。"),
+    ("以斯拉率领百姓往。", "以斯拉率领百姓往。", "以斯拉率领百姓往逆时针方向走。"),
+    ("以斯拉率领百姓。", "以斯拉率领百姓往。", "以斯拉率领百姓往逆时针方向走。"),
+    ("我们把这一切来献给神。", "我们把这一切来献给神来保。", "我们把这一切来献给神来保护他们。"),
+])
+@pytest.mark.parametrize("resolution", ["resume", "stop", "silence"])
+def test_ws_vad_keeps_incomplete_chinese_endpoint_in_same_asr_state(
+    tmp_path, prior, finalized, continuation, resolution,
+):
+    class EndpointASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            state.audio_accum = np.concatenate((state.audio_accum, wav))
+            state.language = "Chinese"
+            state.text = prior if state.audio_accum.size <= 6400 else continuation
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            self.finish_calls += 1
+            if state.audio_accum.size <= 6400:
+                state.text = finalized
+            return state
+
+    args = _args()
+    args.vad_silence_sec = 0.7
+    args.vad_force_cut_sec = 1.8
+    args.vad_min_slice_sec = 0.5
+    args.vad_min_active_sec = 0.2
+    args.segment_overlap_sec = 0.0
+    args.final_redecode_on_stop = False
+    args.subtitle_trace_log = True
+    args.subtitle_trace_log_file = str(tmp_path / "chinese-endpoint.jsonl")
+    asr, translator = EndpointASR(), _FakeTranslator()
+    with TestClient(_create_app(args, asr, translator=translator)).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        speech = np.full(6400, 20000, dtype="<i2").tobytes()
+        ws.send_bytes(speech)
+        _receive_until_type(ws, "partial")
+        time.sleep(0.55)
+        ws.send_json({"type": "audio_silence", "duration_ms": 900,
+                      "capture_sample_index": 20800})
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            trace_rows = [json.loads(line) for line in Path(args.subtitle_trace_log_file).read_text().splitlines()]
+            if any(row.get("event") in {"segment_cut_deferred", "segment_finalize_deferred", "segment_finalize_done"}
+                   for row in trace_rows):
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("endpoint was not evaluated")
+        assert len(asr.init_calls) == 1
+        assert translator.calls == []
+        if resolution == "resume":
+            ws.send_bytes(speech)
+            _receive_until_type(ws, "partial")
+        elif resolution == "silence":
+            ws.send_json({"type": "audio_silence", "duration_ms": 1100,
+                          "capture_sample_index": 38400})
+            _poll_ws_with_ping(ws, [], lambda e: e.get("type") == "sentence_committed")
+        ws.send_json({"type": "finish", "mode": "stop"})
+        events = _collect_through_final(ws)
+    assert len(asr.init_calls) == (2 if resolution == "silence" else 1)
+    expected = continuation if resolution == "resume" else finalized
+    assert translator.calls == [(expected, "Chinese", "English")]
+    final = next(event for event in events if event.get("type") == "final")
+    assert final["committed_text"] == expected
+
+
+@pytest.mark.parametrize("text,silence_ms", [
+    ("我们需要明白，圣洁是先于喜乐的。", 900),
+    ("我们需要。", 2000),
+])
+def test_ws_complete_or_long_silent_endpoint_still_commits_promptly(tmp_path, text, silence_ms):
+    class EndpointASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            state.audio_accum = np.concatenate((state.audio_accum, wav))
+            state.language, state.text = "Chinese", text
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            self.finish_calls += 1
+            return state
+
+    args = _args()
+    args.vad_silence_sec = 0.7
+    args.vad_force_cut_sec = 1.8
+    args.vad_min_slice_sec = 0.5
+    args.vad_min_active_sec = 0.2
+    args.final_redecode_on_stop = False
+    asr, translator = EndpointASR(), _FakeTranslator()
+    with TestClient(_create_app(args, asr, translator=translator)).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_bytes(np.full(6400, 20000, dtype="<i2").tobytes())
+        _receive_until_type(ws, "partial")
+        time.sleep(0.55)
+        ws.send_json({"type": "audio_silence", "duration_ms": silence_ms,
+                      "capture_sample_index": 6400 + 16 * silence_ms})
+        committed = _poll_ws_with_ping(ws, [], lambda e: e.get("type") == "sentence_committed")
+        assert committed["text"] == text
+    assert len(asr.init_calls) == 2
+
+
+def test_ws_silero_confirmed_speech_vetoes_energy_silence_cut(monkeypatch, tmp_path):
+    class QuietResumingASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            state.audio_accum = np.concatenate((state.audio_accum, wav))
+            state.language = "Chinese"
+            state.text = "他们正在继续" if state.audio_accum.size <= 6400 else "他们正在继续往前走。"
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            self.finish_calls += 1
+            return state
+
+    # Real endpoint/Silero adapter; substitute only the neural probability.
+    monkeypatch.setattr(demo_streaming_ws, "create_silero_onnx_observer",
+                        lambda threshold: SileroShadowObserver(runner=lambda frame: 0.99, threshold=threshold))
+    args = _args()
+    args.silero_vad_rescue = True
+    args.vad_silence_sec = 0.7
+    args.vad_force_cut_sec = 1.8
+    args.vad_min_slice_sec = 0.5
+    args.vad_min_active_sec = 0.2
+    args.backend_cut_stable_sec = 10.0
+    args.final_redecode_on_stop = False
+    args.subtitle_trace_log = True
+    args.subtitle_trace_log_file = str(tmp_path / "silero-resume.jsonl")
+    asr = QuietResumingASR()
+    with TestClient(_create_app(args, asr)).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_bytes(np.full(6400, 20000, dtype="<i2").tobytes())
+        _receive_until_type(ws, "partial")
+        time.sleep(0.55)
+        ws.send_json({"type": "audio_silence", "duration_ms": 900,
+                      "capture_sample_index": 20800})
+        ws.send_bytes(np.zeros(3200, dtype="<i2").tobytes())
+        _receive_until_type(ws, "partial")
+        ws.send_json({"type": "finish", "mode": "stop"})
+        _collect_through_final(ws)
+    rows = [json.loads(line) for line in Path(args.subtitle_trace_log_file).read_text().splitlines()]
+    assert any(row.get("event") == "silero_decode_rescue" for row in rows)
+    assert not [row for row in rows if row.get("event") == "segment_cut_decision"]
+    assert len(asr.init_calls) == 1
+
+
 def test_ws_client_silence_span_drives_backend_vad_cut(monkeypatch):
     class CountingASR(_FakeASR):
         def __init__(self):
