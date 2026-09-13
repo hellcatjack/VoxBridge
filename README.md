@@ -145,23 +145,23 @@ XL 复用原有 HY 翻译、字幕事件及 TTS/HLS/Listen 链路，不改变翻
 在现有 ROCm 环境中，仅安装这两个固定版本的包，不重新解析全部项目依赖：
 
 ```bash
-/data/Qwen3-ASR/.venv/bin/python -m pip install --no-deps \
+uv pip install --python .venv/bin/python --no-deps \
   sherpa-onnx==1.12.40 sherpa-onnx-core==1.12.40
 ```
 
 项目也声明了 `asr-zipformer` 可选依赖；生产环境优先使用上述精确安装方式，避免替换 Torch、Triton 或 vLLM。服务不会自动下载模型。模型目录必须包含 `encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx`、`tokens.txt`。
 
-当前 AMD 模型位置：
+模型目录示例（按本机安装位置配置）：
 
 ```text
-/data/Qwen3-ASR/models/sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30
+models/sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30
 ```
 
 通过 `--zipformer-model-dir <目录>` 或环境变量 `VOXBRIDGE_ZIPFORMER_MODEL_DIR` 指定路径；可用 `--zipformer-num-threads 2` 指定线程数。用户级 systemd 示例见 [XL 配置](deploy/systemd/voxbridge-8024-zipformer.conf)，安装到现有服务的 drop-in 目录，不覆盖原有 unit、翻译或内存配置：
 
 ```bash
 install -m 0644 deploy/systemd/voxbridge-8024-zipformer.conf \
-  /home/hellcat/.config/systemd/user/voxbridge-8024.service.d/50-zipformer-xl.conf
+  "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/voxbridge-8024.service.d/50-zipformer-xl.conf"
 systemctl --user daemon-reload
 # 确认没有正在进行的采集，再执行；重启会中断会话并需要重新登录。
 systemctl --user restart voxbridge-8024.service
