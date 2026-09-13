@@ -18,6 +18,7 @@ def test_probe_reports_recognized_unit_wait_not_caption_gap_or_source_latency():
     assert result["observed_decode_calls"] == 2
     assert result["decode_batch_sec"]["max"] == .4
     assert result["recognized_unit_wait_sec"]["p95"] == 3
+    assert result["oldest_recognized_pending_age_sec"]["p95"] == 4
     assert result["source_to_commit_latency_sec"] is None
     assert result["final_text"] == "我们感谢上帝。后文"
 
@@ -38,6 +39,7 @@ def test_probe_never_matches_a_repeated_phrase_in_an_old_segment():
         {"wall_sec": 13, "event": {"type": "final", "text": "感谢上帝。感谢上帝。"}},
     ]
     assert summarize(rows, [])["recognized_unit_wait_sec"]["max"] == 2
+    assert summarize(rows, [])["oldest_recognized_pending_age_sec"]["max"] == 2
 
 
 def test_benchmark_refuses_nonlocal_translation_or_missing_model():
@@ -52,3 +54,9 @@ def test_probe_keeps_full_committed_transcript_after_window_rotation():
     rows = [{"wall_sec": 45, "event": {"type": "final", "text": "最后一段。",
              "committed_text": "第一段。第二段。最后一段。", "tentative_text": ""}}]
     assert summarize(rows, [])["final_text"] == "第一段。第二段。最后一段。"
+
+
+def test_probe_accepts_stop_after_empty_rotated_window_with_committed_text():
+    from tools.benchmark_qwen_submission import summarize
+    rows = [{"wall_sec": 46, "event": {"type": "final", "text": "", "committed_text": "前一段已经完整提交。"}}]
+    assert summarize(rows, [])["final_text"] == "前一段已经完整提交。"

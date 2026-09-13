@@ -6,6 +6,12 @@ All notable public changes to VoxBridge are documented here.
 
 ### Fixed
 
+- Disabled Zipformer switching in capture UI and rejected legacy XL requests
+  before model loading; retained offline research assets and adapter tests.
+- Added local Chinese Qwen decoder/pending-text diagnostics with production
+  off/shadow modes. Smaller adaptive clauses remain benchmark-only after real
+  audio exposed cross-segment duplication; production segmentation is unchanged.
+
 - Hardened shared HLS listening with end-to-end translated-audio backlog,
   per-device Auto speed control, playhead-aligned captions, and recoverable
   historical-silence compaction that cannot permanently strand playback in a

@@ -12919,6 +12919,12 @@ def _build_tts_synthesizer(args: argparse.Namespace, *, translator: Any) -> Any:
     return None
 
 
+def _qwen_submission_mode_arg(value: str) -> str:
+    if value not in {"off", "shadow"}:
+        raise argparse.ArgumentTypeError("Production Qwen submission mode must be off or shadow; adaptive is benchmark-only")
+    return value
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="VoxBridge Streaming Web Demo (HTTPS + WebSocket)")
     p.add_argument("--asr-model-path", default="Qwen/Qwen3-ASR-0.6B", help="Model name or local path")
@@ -13114,7 +13120,9 @@ def parse_args() -> argparse.Namespace:
         default=32,
         help="Target CJK length before a rollback-safe comma/semicolon/colon subtitle unit may be committed; 0 disables",
     )
-    p.add_argument("--qwen-submission-mode", choices=("off", "shadow", "adaptive"), default="off",
+    p.add_argument("--qwen-submission-mode", type=_qwen_submission_mode_arg,
+                   choices=("off", "shadow"),
+                   default=os.environ.get("VOXBRIDGE_QWEN_SUBMISSION_MODE", "off"),
                    help="Local Chinese Qwen pending-clause policy; shadow records decisions only")
     p.add_argument("--qwen-submission-budget-sec", type=_non_negative_float_arg, default=8.0,
                    help="Pending-text age before searching a smaller punctuation boundary")

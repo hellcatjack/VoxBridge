@@ -178,3 +178,47 @@ def test_new_session_resets_policy_but_segment_rotation_keeps_pending_age():
     decision = policy.split(text, [], now=11, splitter=split)
     assert not decision.used_small_target
     assert decision.units == []
+
+
+def test_retracted_punctuation_in_processed_prefix_cannot_swallow_pending_sentence():
+    from voxbridge.streaming.submission_policy import PendingClausePolicy
+    from voxbridge.cli.demo_streaming_ws import _split_translation_units_and_tail
+    policy = PendingClausePolicy(budget_sec=0)
+    first = "那当中我们可能有很多爷爷奶奶，或是家长很喜欢陪小孩子玩这个积木，"
+    question = "对不对？"
+    new_sentence = "乐高这个积木，都是一小块一小块不同的颜色的方块，那可以有千变万化的组合。"
+    rewritten = first.rstrip("，") + question + new_sentence
+    result = policy.split(rewritten, [first, question], now=10,
+        splitter=lambda value, target: _split_translation_units_and_tail(value, target_cjk_chars=target))
+    assert result.prefix_matched
+    assert result.units[:2] == [first, question]
+    assert "".join(result.units[2:]) + result.tail == new_sentence
+
+
+def test_service_environment_can_enable_shadow_and_cli_can_roll_it_back(monkeypatch):
+    import sys
+    from voxbridge.cli.demo_streaming_ws import parse_args
+    monkeypatch.setenv("VOXBRIDGE_QWEN_SUBMISSION_MODE", "shadow")
+    monkeypatch.setattr(sys, "argv", ["voxbridge"])
+    assert parse_args().qwen_submission_mode == "shadow"
+    monkeypatch.setattr(sys, "argv", ["voxbridge", "--qwen-submission-mode", "off"])
+    assert parse_args().qwen_submission_mode == "off"
+
+
+def test_invalid_submission_environment_fails_at_configuration(monkeypatch):
+    import sys
+    from voxbridge.cli.demo_streaming_ws import parse_args
+    monkeypatch.setenv("VOXBRIDGE_QWEN_SUBMISSION_MODE", "unknown")
+    monkeypatch.setattr(sys, "argv", ["voxbridge"])
+    with pytest.raises(SystemExit) as exc:
+        parse_args()
+    assert exc.value.code == 2
+
+
+def test_production_cli_rejects_unqualified_adaptive_candidate(monkeypatch):
+    import sys
+    from voxbridge.cli.demo_streaming_ws import parse_args
+    monkeypatch.setattr(sys, "argv", ["voxbridge", "--qwen-submission-mode", "adaptive"])
+    with pytest.raises(SystemExit) as exc:
+        parse_args()
+    assert exc.value.code == 2

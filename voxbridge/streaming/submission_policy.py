@@ -11,6 +11,30 @@ def _compact(text: str) -> str:
     return "".join(text.split())
 
 
+def _processed_prefix_end(text: str, prefix: str) -> int | None:
+    """Align previously accepted words across clause-punctuation revisions.
+
+    This tolerance is ONLY for the processed prefix, never for pending boundary
+    agreement. Decimal points and punctuation touching digits remain significant.
+    """
+    def significant(value):
+        for index, char in enumerate(value):
+            if char.isspace():
+                continue
+            adjacent_digit = ((index > 0 and value[index - 1].isdigit())
+                              or (index + 1 < len(value) and value[index + 1].isdigit()))
+            if char in "，。！？；：,!?;:" and not adjacent_digit:
+                continue
+            yield char, index
+    wanted = "".join(char for char, _ in significant(prefix))
+    source = list(significant(text))
+    if not "".join(char for char, _ in source).startswith(wanted):
+        return None
+    if not wanted:
+        return 0
+    return source[len(wanted)][1] if len(source) > len(wanted) else len(text)
+
+
 class PendingTextClock:
     """First-seen ages for bounded pending text, not the whole transcript."""
 
@@ -119,19 +143,14 @@ class PendingClausePolicy:
 
     def split(self, text: str, locked_units: list[str], *, now: float,
               splitter: Callable[[str, int], tuple[list[str], str]]) -> ClauseDecision:
-        prefix = _compact("".join(locked_units))
-        if not _compact(text).startswith(prefix):
+        end = _processed_prefix_end(text, "".join(locked_units))
+        if end is None:
             self.clock.update("", now)
             self._proposed = []
             units, tail = splitter(text, self.target)
             return ClauseDecision(units, tail, 0.0, False, False)
         # Map the compact prefix back onto original source positions. Do not
         # reinterpret already submitted boundaries when the budget expires.
-        end, seen = 0, 0
-        while seen < len(prefix):
-            if not text[end].isspace():
-                seen += 1
-            end += 1
         pending = text[end:]
         self.clock.update(pending, now)
         age = self.clock.age(now)

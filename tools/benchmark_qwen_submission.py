@@ -39,20 +39,36 @@ def distribution(values):
 
 
 def summarize(rows, calls):
+    from voxbridge.streaming.submission_policy import PendingTextClock
     if any(row["event"].get("type") == "error" for row in rows):
         raise ValueError("Benchmark contains an error event")
     finals = [row["event"] for row in rows if row["event"].get("type") == "final"]
-    if not finals or not finals[-1].get("text", "").strip():
+    if not finals or not (finals[-1].get("committed_text") or finals[-1].get("text", "")).strip():
         raise ValueError("Benchmark has no nonempty final transcript")
     partials, waits, gaps, commits, translations = [], [], [], [], []
+    pending_clock, pending_ages = PendingTextClock(), []
+    pending_segment = None
     for row in rows:
         event = row["event"]
         kind = event.get("type")
         if kind == "partial":
             partials.append(row)
+            segment = event.get("stability", {}).get("segment_id")
+            if segment != pending_segment:
+                # Exported partials do not prove carry alignment. Reset this
+                # diagnostic across windows instead of aging unrelated repeats.
+                pending_clock.update("", row["wall_sec"])
+                pending_segment = segment
+            pending_clock.update(event.get("tentative_text", event.get("text", "")), row["wall_sec"])
         elif kind == "sentence_committed":
             segment = event.get("stability", {}).get("segment_id", event.get("segment_id"))
             needle = "".join(event["text"].split())
+            if pending_clock.text and (pending_clock.text.startswith(needle) or needle.startswith(pending_clock.text)):
+                pending_ages.append(pending_clock.age(row["wall_sec"]))
+                if len(pending_clock.text) >= len(needle):
+                    pending_clock.consume_prefix(needle)
+                else:
+                    pending_clock.update("", row["wall_sec"])
             # Exact recognized complete-unit appearance, NOT source word timing.
             matches = [p["wall_sec"] for p in partials
                        if segment is not None and p["event"].get("stability", {}).get("segment_id") == segment
@@ -71,6 +87,8 @@ def summarize(rows, calls):
         "decode_batch_sec": distribution([call["seconds"] for call in decoded]),
         "recognized_unit_wait_sec": distribution(waits),
         "recognized_unit_wait_samples": len(waits),
+        "oldest_recognized_pending_age_sec": distribution(pending_ages),
+        "oldest_recognized_pending_age_samples": len(pending_ages),
         "source_to_commit_latency_sec": None,
         "caption_gap_sec": distribution(gaps),
         "commit_count": len(commits), "translations": translations,

@@ -7,10 +7,33 @@ This guide describes a public-facing VoxBridge deployment while keeping the appl
 - Linux, Python `>=3.10`, and `uv`.
 - A GPU runtime supported by Qwen3-ASR and vLLM.
 - Torch plus ROCm or CUDA versions selected for the target accelerator.
-- Optional OpenAI-compatible translation API.
+- Optional OpenAI-compatible translation API on the same local AMD server (not a cloud API).
 - HTTPS reverse proxy for untrusted networks.
 
 Install accelerator-specific packages according to the hardware vendor and upstream Qwen3-ASR/vLLM documentation. Do not copy a Torch or Triton index intended for different hardware.
+
+### Qwen-only and local-only operation
+
+Production no longer supports Zipformer switching or loading. Preserve model
+files for recovery, but replace the old XL environment injection with
+`deploy/systemd/voxbridge-8024-zipformer.conf`, which unsets that configuration.
+A full application restart releases an XL instance loaded by an older process.
+Check active producers and listeners before restarting.
+
+`deploy/systemd/voxbridge-8024-qwen-local.conf` enables local-only Hugging Face
+asset resolution, disables upstream usage telemetry, and selects `shadow` Qwen
+submission diagnostics. Prepare complete model/tokenizer/G2P assets beforehand;
+missing assets must fail locally. These environment variables do not constitute
+a network firewall. Validate offline operation separately in an isolated test
+process while allowing the existing same-host HY endpoint.
+
+Production submission modes are `off` and `shadow`; the latter does not change
+subtitles or translated speech. The experimental adaptive boundary candidate
+failed real-audio quality checks and is not accepted by the production CLI.
+The existing 45-second window, HY prompt, and Listen/HLS/Auto settings remain
+unchanged. To disable diagnostics, set `VOXBRIDGE_QWEN_SUBMISSION_MODE=off` in the
+application's drop-in and restart during an idle period. Do not roll back to a
+pre-Qwen-only version merely to disable diagnostics, since that restores XL.
 
 ## 2. Install in `.venv`
 

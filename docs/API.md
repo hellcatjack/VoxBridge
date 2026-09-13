@@ -1244,3 +1244,25 @@ Relevant recent events:
 
 Trace logs can contain meeting content. Treat them as sensitive data and do not
 commit them.
+
+### Local Qwen submission diagnostics
+
+`--qwen-submission-mode shadow` records Chinese-to-English Qwen observations
+without changing subtitle commits, translations, or TTS confirmation. The
+production CLI supports only `off` and `shadow`; adaptive smaller-clause search
+has not passed the real-audio quality gate and is restricted to the isolated
+benchmark harness. English-to-Chinese behavior is unchanged.
+
+- `qwen_decoder_call`: actual SDK chunk advancement, call cost, decoded batch
+  cost, buffered audio, and current window duration. A call that only buffers
+  input has zero decode advancement; batch cost is not per-chunk latency.
+- `qwen_submission_observation`: actual decoder count, observed hypotheses,
+  pending-text age, candidate age/hits, prefix alignment and waiting reason.
+  In shadow mode `ready_new_commits` describes the unchanged real commit path,
+  not a promise that the experimental candidate would be safe to publish.
+
+Repeated calls with the same SDK chunk ID cannot add agreement. A call decoding
+several chunks yields only one observed final hypothesis. Pending age starts
+when text is recognized, not when the speaker says it; it is not source-to-TTS
+latency. These fields reuse the existing local trace retention controls and do
+not expose authentication settings or add a cloud telemetry destination.
