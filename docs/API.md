@@ -400,6 +400,12 @@ explicit `qwen3-asr` is accepted. Requests for `zipformer-xl` return an
 The `ready.asr_engines` list advertises Qwen only. Old model-directory
 configuration cannot re-enable Zipformer.
 
+`--backend gufo` is a server-side HIP runtime selection. Both Gufo and
+vLLM advertise `qwen3-asr`; do not send `gufo` as `asr_engine`. The Gufo
+profile accepts one capture WebSocket, independent of the number of public
+`/listen` subscribers. Its worker uses a private socket pair, not another
+HTTP or WebSocket endpoint.
+
 Starts or restarts one streaming session on the current WebSocket connection.
 The backend resets ASR state, subtitle state, text pool state, pending
 translations, alignment counters, and audio queues.
@@ -416,9 +422,9 @@ translations, alignment counters, and audio queues.
 Fields:
 
 - `language`: optional ASR force language. Supported values are normalized by
-  the backend, typically `Chinese` or `English`.
+  the backend, typically `Chinese`, `English`, or `Japanese`.
 - `translation_direction`: optional translation direction. Supported values:
-  `zh2en` and `en2zh`. Unknown values fall back to `zh2en`.
+  `zh2en`, `en2zh`, and `ja2zh`. Unknown values fall back to `zh2en`.
 - `asr_context_terms`: optional array of short glossary terms. Field presence is
   significant: a non-empty array overrides the configured context schedule, an
   empty array explicitly disables context, and an omitted field preserves the
@@ -426,6 +432,26 @@ Fields:
 - `tts_enabled` and `tts_client_id`: deprecated private-TTS compatibility fields.
   The main VoxBridge page no longer sends them. New listener devices use
   `/listen`; stable translation broadcast does not depend on these fields.
+
+An explicit direction is authoritative even if `language` conflicts: `zh2en`
+forces Chinese ASR, `en2zh` forces English, and `ja2zh` forces Japanese.
+Japanese-to-Chinese uses the existing translation API and Chinese TTS assets:
+
+```json
+{
+  "type": "start",
+  "translation_direction": "ja2zh",
+  "asr_context_terms": []
+}
+```
+
+The corresponding `started` event reports `language: "Japanese"`,
+`translation_source_language: "Japanese"`, and
+`translation_target_language: "Chinese"` with default language labels. A legacy
+language-only Japanese request also selects `ja2zh`. Kana-only original text is
+accepted; backend clause budgets count kana as characters, and Japanese quotes
+and ideographic commas are recognized by the existing boundary pipeline. The
+frontend neither segments Japanese text nor guesses sentence stability.
 
 `start` validates and constructs the replacement ASR state before resetting the
 active session. Invalid context therefore returns `error` without replacing the
@@ -501,6 +527,8 @@ translation work.
 Recommended UI behavior is to send this before `start` and lock the selector
 during an active session, because the ASR force language and translation
 direction should not drift apart mid-session.
+This operation accepts the same `zh2en`, `en2zh`, and `ja2zh` directions as
+`start`; source and target labels are resolved from the same shared metadata.
 
 ### `set_tts_enabled` (deprecated)
 
@@ -625,8 +653,9 @@ the backend does not trim its internal meeting state when it trims a snapshot.
 
 ### `sentence_committed`
 
-Sent when a source subtitle sentence becomes solidified. The frontend should add
-one stable subtitle row keyed by `sentence_id`.
+Sent when a source sentence or stable clause becomes solidified. The frontend
+should add one stable subtitle unit keyed by `sentence_id`, not necessarily a
+separate visual paragraph.
 
 ```json
 {
@@ -662,6 +691,12 @@ events with separate `sentence_id` values.
 `stable_clause` for a long clause committed at a comma, semicolon, or colon.
 Both are backend-authoritative stable units. A stable clause does not rotate or
 finish the ASR streaming state.
+
+Every new commit also includes `tentative_text` and `tail_reading` for the
+remaining uncommitted suffix. Apply this tail in the same render as the new
+source unit, rather than retaining the preceding partial until the next decode.
+This avoids displaying the committed clause twice during promotion. An empty
+suffix does not reserve an empty paragraph in the current capture page.
 
 ### `sentence_updated`
 
@@ -930,7 +965,7 @@ Important behavior updates:
   Superseded requests are rejected before translation when possible and again
   before publication, preventing an older response from overwriting a newer
   source sentence.
-- Translation direction: `zh2en` and `en2zh` are first-class protocol values.
+- Translation direction: `zh2en`, `en2zh`, and `ja2zh` are first-class protocol values.
   `start` applies the requested direction and `set_translation_direction`
   returns the effective source and target labels.
 - Translation queue cleanup: changing direction or starting a new session
@@ -946,6 +981,70 @@ Important behavior updates:
 - Backend trace logging can write structured subtitle and text-pool rows to a
   JSONL file through `--subtitle-trace-log-file`.
 
+### Capture-page reading behavior
+
+The capture page keeps the latest 100 committed source records plus the
+generating tail in a single scrollable reading flow. A paragraph may contain
+several records. In paired mode, each paragraph places the translation to the
+left of its source when space permits, or immediately above it when the panel
+is narrow or type is large. Both languages wrap naturally. There are no
+independent panes. Pending translations do not create blank lines; late
+results update their original paragraph in source order.
+
+`paired`, `source` and `target` are browser preferences per translation
+direction, not WebSocket fields. Hold the comparison button in a single-language
+view to temporarily reveal both texts. Changing views, fonts or scroll lock
+does not restart audio, suppress translation jobs or alter TTS eligibility.
+
+Current backends include `reading` on `sentence_committed`, `sentence_updated`,
+and `sentence_translation`, and `tail_reading` on `partial`, `final`, and
+`sentence_committed`. For example, a committed English clause can carry:
+
+```json
+{
+  "paragraph_id": "1781901841676-386666-1",
+  "sentence_end": false,
+  "source_separator": " ",
+  "translation_separator": "",
+  "source_text": "We read this passage together,",
+  "translation_text": "我们一同阅读这段经文，"
+}
+```
+
+`paragraph_id` is an opaque, immutable display-group ID. Consecutive units sharing
+it are rendered inline; a different ID starts a new paragraph. The first visible
+unit never prepends a separator, including after history eviction. The backend
+reuses its existing strong-boundary/abbreviation handling to determine
+`sentence_end`: a stable clause or incomplete segment tail continues the current
+paragraph, while the unit after a complete sentence starts another. Published
+group IDs do not change during source/translation revisions, so later units are
+not regrouped around an already displayed correction.
+
+`source_text` and `translation_text` are presentation-only strings. They preserve
+the raw text's non-whitespace characters and may contain newlines for complete
+sentences inside one submission unit. `tail_reading` has the same placement and
+source fields but no translated text. Its ID predicts the next unit's placement
+without creating or advancing a `sentence_id`. When adjacent units share an ID,
+the supplied source/translation separator joins their text (English space;
+Chinese/Japanese no additional space). The browser does not infer sentence
+endings, join clauses by punctuation, or maintain a vocabulary list. Clients
+without this metadata may retain legacy unit-per-row rendering.
+
+Paragraph grouping does not wait for the whole sentence before translating:
+stable clauses keep their separate IDs, revisions, translation jobs, and TTS
+gates. Raw `text`, `translation`, and compatibility snapshots are unchanged and
+must not be replaced with the formatted strings for inference or synthesis.
+
+`partial` updates the generating tail. Manual scrolling pauses follow unless
+the user locks the display to the latest content. Paragraph anchors preserve
+the reading position during revisions, resizing and eviction while the
+anchored paragraph is retained. Returning to the bottom or using the latest
+button resumes follow. Reflow on rotation is not a manual scroll. The page
+respects reduced-motion preferences.
+
+These are presentation rules only. ASR segmentation, `sentence_id`, `revision`,
+translation scheduling, backend stability, and TTS publication are unchanged.
+
 ### ESV terminology policy for Chinese-to-English
 
 Chinese-to-English requests instruct both translation backends to use standard
@@ -958,7 +1057,7 @@ retain the general fidelity-only prompt.
 ### Bounded ASR Context Schedule
 
 `--asr-context-schedule <path>` optionally supplies a short, time-windowed
-glossary for vLLM ASR states. It is disabled by default. The schedule is data,
+glossary for streaming Qwen ASR states. It is disabled by default. The schedule is data,
 not sentence-splitting logic, and must not contain transcript sentences or
 punctuation-delimited phrases.
 
@@ -1090,6 +1189,10 @@ an observation-count threshold:
 - `--early-translation-short-stable-hits 4`
 - `--stable-clause-target-cjk-chars 32`
 - `--stable-clause-target-latin-words 24`
+
+These are CLI defaults. The [deployed Gufo profile](DEPLOYMENT.md#gufo-hip-profile)
+uses 14 CJK characters and 10 Latin words. The server still needs an eligible
+boundary and evidence of stability; neither number requests a browser line break.
 
 The stricter pair applies structurally to short English terminal sentences.
 A terminal sentence or long clause is not promoted until unchanged-duration and

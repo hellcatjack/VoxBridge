@@ -17,6 +17,8 @@ from typing import Any, Awaitable, Callable, Sequence
 
 import websockets
 
+from voxbridge.translation_directions import TRANSLATION_DIRECTIONS
+
 
 @dataclass(frozen=True)
 class SoakConfig:
@@ -243,7 +245,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--chunk-ms", type=int, default=320)
     parser.add_argument("--realtime-factor", type=float, default=1.0)
     parser.add_argument("--language", default="")
-    parser.add_argument("--translation-direction", choices=("zh2en", "en2zh"), default="zh2en")
+    parser.add_argument("--translation-direction", choices=tuple(TRANSLATION_DIRECTIONS), default="zh2en")
     parser.add_argument("--context-term", action="append", default=[])
     parser.add_argument("--no-tts", action="store_true")
     parser.add_argument("--tts-client-id", default="")

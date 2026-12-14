@@ -5,7 +5,8 @@ This guide describes a public-facing VoxBridge deployment while keeping the appl
 ## 1. Prerequisites
 
 - Linux, Python `>=3.10`, and `uv`.
-- A GPU runtime supported by Qwen3-ASR and vLLM.
+- A GPU runtime for the selected Qwen3-ASR backend. The deployed Gufo HIP
+  profile targets AMD `gfx1151` only. The portable service example uses vLLM.
 - Torch plus ROCm or CUDA versions selected for the target accelerator.
 - Optional OpenAI-compatible translation API on the same local AMD server (not a cloud API).
 - HTTPS reverse proxy for untrusted networks.
@@ -34,6 +35,12 @@ The existing 45-second window, HY prompt, and Listen/HLS/Auto settings remain
 unchanged. To disable diagnostics, set `VOXBRIDGE_QWEN_SUBMISSION_MODE=off` in the
 application's drop-in and restart during an idle period. Do not roll back to a
 pre-Qwen-only version merely to disable diagnostics, since that restores XL.
+
+Japanese-to-Chinese (`ja2zh`) uses the same Qwen ASR and local Q8_0 translation
+API as the Chinese/English directions. Select it on the capture page before
+Start; Chinese translated speech uses the existing Kokoro Chinese assets.
+No extra GPU worker, model download, service, or port is required. Direction
+configuration is shared between the capture UI, protocol, and ASR capabilities.
 
 ## 2. Install in `.venv`
 
@@ -117,7 +124,9 @@ Replace the placeholder locally. Never commit this file or its value.
 
 ## 4. Configure a user-level service
 
-Install the repository under `~/src/VoxBridge`, then create `~/.config/systemd/user/voxbridge-8024.service`:
+Install the repository under `~/src/VoxBridge`, then create `~/.config/systemd/user/voxbridge-8024.service`.
+The following baseline uses the CLI default, vLLM. For the current Gufo
+deployment, substitute the [Gufo profile](#gufo-hip-profile) **before** starting.
 
 ```ini
 [Unit]
@@ -156,6 +165,60 @@ Add translation, VAD, context schedule, queue, or model-memory flags to `ExecSta
 .venv/bin/python -m voxbridge.cli.demo_streaming_ws --help
 ```
 
+### Gufo HIP profile
+
+Gufo runs the same Qwen model behind the same `/ws` API. It is selected at
+server startup, never per client. The adapter requires an executable built
+for VoxBridge's draft protocol, not an upstream `gufo` CLI. See the
+[worker prerequisites](../tools/gufo_lab/README.md#local-prerequisites).
+The external patched source fixture, matching ROCm SDK, worker executable
+and model files are not distributed with this repository. A clean checkout
+alone cannot build or run this profile.
+
+Preflight as the service user, in the service environment, without loading a GPU model:
+
+```bash
+test -x "$HOME/.local/libexec/gufo-draft"
+.venv/bin/python - <<'PY'
+from pathlib import Path
+from huggingface_hub import snapshot_download
+weights = Path(snapshot_download("Qwen/Qwen3-ASR-0.6B", local_files_only=True))
+assert (weights / "model.safetensors").is_file()
+PY
+```
+
+The model argument must be the exact repository ID, not a filesystem path.
+The cached snapshot must also contain the processor and tokenizer. Replace
+`--backend vllm` and its engine-only cache/memory flags in the example with
+these ASR arguments. Keep the existing model, host, `--port 8024`, login,
+translation, VAD and TTS settings. Specify each option only once.
+
+```text
+--backend gufo --gufo-worker %h/.local/libexec/gufo-draft
+--max-connections 1 --chunk-size-sec 0.6 --max-new-tokens 32
+--unfixed-chunk-num 4 --unfixed-token-num 5
+--segment-hard-cut-sec 45 --segment-overlap-sec 0.4
+--segment-final-redecode --no-final-redecode-on-stop
+--stable-clause-target-latin-words 10 --stable-clause-target-cjk-chars 14
+```
+
+This is an argument list for the existing systemd `ExecStart`, not a
+standalone unit. Use line continuations as in the example. For a shell,
+replace `%h` with `$HOME`. The 10/14 clause targets override the CLI's 24/32;
+they are not a display width, hard audio cut or the experimental adaptive
+submission policy. The 32-token ASR budget is separate from the translation
+generation cap. Gufo does not allocate a vLLM EngineCore or use its cache flags.
+
+For a backend change, wait until capture and listeners are idle. Save the
+working unit privately, stop `voxbridge-8024.service` and verify the old ASR
+process and listener have exited. Never start both engines on the same GPU.
+After editing the unit, run `systemctl --user daemon-reload` followed by
+`systemctl --user start voxbridge-8024.service`. Verify the port and process
+tree below. Look for `ASR backend=gufo mode=guarded` and `HIP=gfx1151` in
+the configured application log. There is no automatic CPU/vLLM fallback.
+For rollback, stop and verify again, restore the saved vLLM unit including
+its memory limits, reload systemd and start the same service.
+
 ### Couple the translation API lifecycle
 
 The production host can make the existing Q8_0 llama.cpp translation server a
@@ -173,14 +236,39 @@ install -m 644 deploy/systemd/voxbridge-8024-translation.conf \
 systemctl --user daemon-reload
 ```
 
-`voxbridge-translation.service` invokes
-`/app/llama.cpp/llama-server-normal.sh start`, tracks its PID, and waits until
+`voxbridge-translation.service` requires a `run` action in
+`/app/llama.cpp/llama-server-normal.sh`. This action must `exec` the configured
+llama-server in the foreground without reading or writing a PID file, so a
+leftover PID after a reboot cannot identify an unrelated process.
+VoxBridge's `ExecStartPre` waits until
 `GET http://127.0.0.1:8001/v1/models` exposes
-`tencent/HY-MT1.5-1.8B-GGUF:Q8_0`. The public listener remains
+`tencent/Hy-MT3-1.8B-GGUF:Q8_0`. The LAN listener remains
 `0.0.0.0:8001`; the loopback URL is only the local readiness probe.
-VoxBridge starts only after that check succeeds. The reverse stop ordering
-releases WebSocket, ASR, translation, and TTS work before invoking
-`/app/llama.cpp/llama-server-normal.sh stop`.
+VoxBridge starts only after that check succeeds. The translation worker can
+retry while the main unit waits for readiness. The reverse stop ordering
+releases WebSocket, ASR, translation, and TTS work before systemd stops the
+translation cgroup.
+
+The production Vulkan launcher loads the checksum-verified local
+`Hy-MT3-1.8B-Q8_0.gguf` (not a benchmark artifact or runtime download).
+Its `--alias`, the drop-in's `VOXBRIDGE_TRANSLATION_MODEL`, and the application's
+`--translation-api-model tencent/Hy-MT3-1.8B-GGUF:Q8_0` must match. Stop
+the stack before switching weights, then update all three together. To roll
+back, restore all three to the previous model before starting the main unit.
+
+For the 1.8B Q8_0 Vulkan translation server, use `--ctx-size 16384 --parallel 2
+--batch-size 1024 --ubatch-size 512`. With two slots this allows 8192 tokens
+per request, including the prompt and response. The FP16 KV cache uses about
+1 GiB instead of 16 GiB with the previous 262144-token context. These are
+llama.cpp settings, not ASR flags or a change to VoxBridge's worker count.
+
+The translation generation cap defaults to `--translation-max-new-tokens 256`.
+Update any explicit `128` override in an existing application unit to `256`
+and run `systemctl --user daemon-reload` before starting the stack. This is a
+ceiling, not a target output length: a completed translation still stops early.
+The OpenAI-compatible client retains its existing `finish_reason=length` retry
+up to 512 tokens. This setting does not change ASR generation limits or select
+a llama.cpp backend; the current local Vulkan/Q8_0 deployment stays unchanged.
 
 Do not enable or invoke the translation service separately after installing
 this coupling. Manage the stack through the existing VoxBridge unit:
@@ -217,8 +305,8 @@ OOMPolicy=stop
 ```
 
 `MemoryHigh` applies reclaim pressure before the hard `MemoryMax` boundary.
-`TasksMax` leaves headroom above the measured single-engine thread count while
-preventing a second full EngineCore from silently joining the same service.
+`TasksMax` bounds the number of tasks, not the number of models. It is not a
+singleton lock. Verify the worker process tree independently after every switch.
 These values cover only the `voxbridge-8024.service` cgroup; an external OpenAI-compatible translation service has its own process and memory budget.
 Do not lower either memory boundary without a full real-time soak.
 
@@ -521,7 +609,7 @@ this source-order policy with a global seven-second delay. Tune it only from obs
 `tts_late_revision_after_release` timing; do not add punctuation,
 language-specific word lists, or frontend timers to infer speech stability.
 
-vLLM may allocate the multimodal processor cache in both the API and EngineCore
+For the vLLM backend only: vLLM may allocate the multimodal processor cache in both the API and EngineCore
 processes. Use `--mm-processor-cache-gb 0` for the single-microphone,
 single-connection streaming profile because changing live audio has no useful
 cross-request processor-cache reuse. A nonzero value can improve repeated
@@ -601,15 +689,19 @@ curl --fail --silent http://127.0.0.1:8001/v1/models
 Check process topology:
 
 ```bash
-ps -eo pid,ppid,cmd | rg '[v]oxbridge\.cli\.demo_streaming_ws|VLLM::EngineCore'
+pid=$(systemctl --user show voxbridge-8024.service --property=MainPID --value)
+ps -o pid,ppid,comm -p "$pid" --ppid "$pid"
+ps -eo pid,ppid,comm | rg 'gufo-draft|VLLM::EngineCor|llama-server'
 ```
 
-A single-GPU deployment should normally show one VoxBridge backend and one EngineCore. Investigate duplicate processes before accepting traffic.
+Expect one VoxBridge process and one ASR worker: `gufo-draft` for Gufo
+or EngineCore for vLLM, never both. The optional `llama-server` is a separate
+translation process. Investigate duplicate workers before accepting traffic.
 
 An unauthenticated local HTTP request should redirect to login:
 
 ```bash
-curl -I http://127.0.0.1:8024/
+curl -sS -D - -o /dev/null http://127.0.0.1:8024/
 ```
 
 Review logs without publishing subtitle content:
@@ -662,14 +754,17 @@ that telemetry.
 
 ## 7. Upgrade and rollback
 
-Before an upgrade, stop active browser sessions cleanly. Then:
+Before an upgrade, stop active browser sessions cleanly. For Gufo, also retain
+the matching worker and its SDK alongside the previous unit configuration.
+Check the dependency changes before applying them to an accelerator-specific
+environment. Then:
 
 ```bash
 cd ~/src/VoxBridge
 git fetch --tags origin
 git pull --ff-only origin main
 uv pip install --python .venv/bin/python -e .
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q tests tools/gufo_lab
 systemctl --user restart voxbridge-8024.service
 ss -lntp | rg ':8024'
 ```
@@ -679,7 +774,7 @@ For rollback, select a previously verified commit or annotated tag, reinstall th
 ## 8. Operational safety
 
 - Prefer graceful WebSocket `finish` and systemd stop before replacement.
-- Confirm old backend and EngineCore PIDs exit before starting another model process.
+- Confirm the previous backend and its `gufo-draft` or EngineCore worker have exited before starting another model process.
 - Monitor `NRestarts`, process RSS, GPU memory, GTT, queue depth, and queue-drop trace fields during long sessions.
 - Monitor CPU load, process RSS, HLS queue depth, `/tmp/voxbridge-tts-hls-8024`, and the single FFmpeg child after enabling Kokoro. Adding listeners must not add synthesis workers or FFmpeg processes; high backlog degrades by increasing spoken delay rather than duplicating CPU model runs.
 - Compare `silero_shadow_observation` and `silero_shadow_disagreement` with `silent_decode_skipped`, `audio_preroll_replayed`, and subsequent ASR output before allowing a neural VAD to influence control decisions.

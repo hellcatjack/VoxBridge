@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 models_url="${VOXBRIDGE_TRANSLATION_MODELS_URL:-http://127.0.0.1:8001/v1/models}"
-expected_model="${VOXBRIDGE_TRANSLATION_MODEL:-tencent/HY-MT1.5-1.8B-GGUF:Q8_0}"
+expected_model="${VOXBRIDGE_TRANSLATION_MODEL:-tencent/Hy-MT3-1.8B-GGUF:Q8_0}"
 timeout_sec="${VOXBRIDGE_TRANSLATION_READY_TIMEOUT_SEC:-120}"
 
 if ! [[ "${timeout_sec}" =~ ^[1-9][0-9]*$ ]]; then

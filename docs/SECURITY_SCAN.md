@@ -1,5 +1,23 @@
 # Security Scan Report
 
+## 2026-12-14 Gufo and paired reading
+
+Scope: staged changes since `8b4fdaa` in the standalone VoxBridge repository.
+These checks are not a full security audit or a scan of all Git history.
+
+- Checked added lines for common private-key, access-token, credential,
+  private IPv4 and personal workspace path patterns. No matches were found.
+  The existing public listener URL and deployment examples are intentional.
+- Reviewed staged paths. The publication includes worker source and the
+  replay harness, not the external patched Gufo tree, SDK, executables,
+  local service environment, recordings, model weights or raw traces.
+- Checked changed Markdown links to local files and headings, Git whitespace,
+  and shell syntax for the worker build and translation readiness scripts.
+- Repository and Gufo tests: 866 passed, one WebKit case skipped because the
+  native touch test requires Chromium CDP. A separate documentation and
+  adapter run also covers parsing the published Gufo profile. No new GPU
+  inference worker was started for publication.
+
 ## 2026-09-12 main handoff
 
 Scope: 13 unpublished commits ending at `e6d678b`, plus the documentation-only

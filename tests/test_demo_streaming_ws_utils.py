@@ -899,7 +899,10 @@ def test_openai_api_translator_keeps_general_prompt_for_en_zh(monkeypatch):
     )
 
 
-def test_openai_api_translator_retries_when_generation_hits_token_limit(monkeypatch):
+@pytest.mark.parametrize("initial_limit,retry_limit", [(64, 128), (256, 512)])
+def test_openai_api_translator_retries_when_generation_hits_token_limit(
+    monkeypatch, initial_limit, retry_limit
+):
     calls = []
 
     class _FakeResponse:
@@ -946,11 +949,45 @@ def test_openai_api_translator_retries_when_generation_hits_token_limit(monkeypa
         "fake-model",
         source_language="English",
         target_language="中文",
-        max_new_tokens=64,
+        max_new_tokens=initial_limit,
     )
 
     assert translator.translate("A long English sentence.", "English", "中文") == "完整输出"
-    assert [call["max_tokens"] for call in calls] == [64, 128]
+    assert [call["max_tokens"] for call in calls] == [initial_limit, retry_limit]
+
+
+def test_openai_api_translator_256_limit_stops_without_retry(monkeypatch):
+    calls = []
+    complete_translation = "The complete translation includes the final words."
+
+    class _FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": complete_translation},
+                }],
+            }).encode("utf-8")
+
+    def fake_urlopen(req, timeout):
+        calls.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    translator = OpenAIAPITranslator(
+        "http://127.0.0.1:8001",
+        "fake-model",
+        max_new_tokens=256,
+    )
+
+    assert translator.translate("完整的原文包括最后几个字。") == complete_translation
+    assert [call["max_tokens"] for call in calls] == [256]
 
 
 def test_find_first_boundary_after_prefers_latest_boundary():
@@ -1170,7 +1207,7 @@ def test_parse_args_accepts_subtitle_snapshot_history_size(monkeypatch):
 def test_parse_args_uses_balanced_early_translation_defaults(monkeypatch):
     monkeypatch.setattr("sys.argv", ["prog"])
     args = parse_args()
-    assert args.translation_max_new_tokens == 128
+    assert args.translation_max_new_tokens == 256
     assert args.early_translation_stable_sec == 0.8
     assert args.early_translation_stable_hits == 3
     assert args.early_translation_short_stable_sec == 1.2
@@ -1577,8 +1614,9 @@ def test_index_template_contains_core_stream_controls():
     assert 'id="btnStart"' in INDEX_HTML_TEMPLATE
     assert 'id="btnStop"' in INDEX_HTML_TEMPLATE
     assert 'id="status"' in INDEX_HTML_TEMPLATE
-    assert 'id="text"' in INDEX_HTML_TEMPLATE
-    assert 'id="translation"' in INDEX_HTML_TEMPLATE
+    assert 'id="readingFlow"' in INDEX_HTML_TEMPLATE
+    assert 'id="text"' not in INDEX_HTML_TEMPLATE
+    assert 'id="translation"' not in INDEX_HTML_TEMPLATE
 
 
 def test_index_template_uses_eye_friendly_light_theme():
@@ -1605,8 +1643,10 @@ def test_index_template_has_configurable_subtitle_font_controls():
     assert 'id="subtitleBottomFontInput"' in INDEX_HTML_TEMPLATE
     assert "--subtitle-top-font-size" in INDEX_HTML_TEMPLATE
     assert "--subtitle-bottom-font-size" in INDEX_HTML_TEMPLATE
-    assert 'font-size: var(--subtitle-top-font-size' in INDEX_HTML_TEMPLATE
-    assert 'font-size: var(--subtitle-bottom-font-size' in INDEX_HTML_TEMPLATE
+    assert '--target-size: var(--subtitle-top-font-size' in INDEX_HTML_TEMPLATE
+    assert '--source-size: var(--subtitle-bottom-font-size' in INDEX_HTML_TEMPLATE
+    assert 'font-size: var(--target-size)' in INDEX_HTML_TEMPLATE
+    assert 'font-size: var(--source-size)' in INDEX_HTML_TEMPLATE
     assert "const SUBTITLE_TOP_FONT_KEY" in INDEX_HTML_TEMPLATE
     assert "const SUBTITLE_BOTTOM_FONT_KEY" in INDEX_HTML_TEMPLATE
     assert "function applySubtitleFontSizes" in INDEX_HTML_TEMPLATE
@@ -1656,8 +1696,11 @@ def test_index_template_disables_frontend_slice_state_machine():
     assert 'if (mode === "slice") {' not in INDEX_HTML_TEMPLATE
 
 
-def test_index_template_uses_two_thirds_height_for_english_lane():
-    assert "grid-template-rows: 2fr 1fr;" in INDEX_HTML_TEMPLATE
+def test_index_template_uses_only_one_reading_flow():
+    assert 'data-mode="split"' not in INDEX_HTML_TEMPLATE
+    assert "subtitleSplitter" not in INDEX_HTML_TEMPLATE
+    assert "patchSubtitleContainer" not in INDEX_HTML_TEMPLATE
+    assert INDEX_HTML_TEMPLATE.count('class="subtitle-stack"') == 1
 
 
 def test_index_template_prefers_committed_sentence_events_for_stream_ui():
@@ -1666,12 +1709,11 @@ def test_index_template_prefers_committed_sentence_events_for_stream_ui():
     assert "const tentativeTail = resolveTentativeTail(" in INDEX_HTML_TEMPLATE
     assert "if (USE_COMMITTED_SENTENCE_EVENTS) {" in INDEX_HTML_TEMPLATE
     assert "const rows = committedRows.slice();" in INDEX_HTML_TEMPLATE
-    assert 'rows.push({ sid: "__tail__", zh: tail, en: "" });' in INDEX_HTML_TEMPLATE
+    assert 'rows.push({ sid: "__tail__", zh: tail, en: "", reading: currentTailReading });' in INDEX_HTML_TEMPLATE
 
 
-def test_index_template_keeps_existing_lane_density_while_allowing_scroll():
-    assert "const MAX_VISIBLE_ROWS_ZH = 4;" in INDEX_HTML_TEMPLATE
-    assert "const MAX_VISIBLE_ROWS_EN = MAX_VISIBLE_ROWS_ZH + 2;" in INDEX_HTML_TEMPLATE
+def test_index_template_allows_scrolling_the_paired_view():
+    assert "patchReadingFlow(groups)" in INDEX_HTML_TEMPLATE
     assert "overflow-y: auto;" in INDEX_HTML_TEMPLATE
 
 
@@ -1680,10 +1722,9 @@ def test_index_template_keeps_full_history_rows_in_committed_mode():
     assert "return rows;" in INDEX_HTML_TEMPLATE
 
 
-def test_index_template_clears_dom_before_resetting_line_node_maps():
+def test_index_template_clears_reading_flow_on_reset():
     assert "function clearSubtitleDom(){" in INDEX_HTML_TEMPLATE
-    assert "if (textEl) textEl.replaceChildren();" in INDEX_HTML_TEMPLATE
-    assert "if (translationEl) translationEl.replaceChildren();" in INDEX_HTML_TEMPLATE
+    assert "readingFlow.replaceChildren();" in INDEX_HTML_TEMPLATE
     assert "clearSubtitleDom();" in INDEX_HTML_TEMPLATE
 
 
@@ -1700,7 +1741,7 @@ def test_index_template_supports_safe_sentence_updated_overwrite():
     assert "function isCommittedSentenceUpgrade" not in INDEX_HTML_TEMPLATE
     assert "function reconcileNextSentenceAfterOverwrite" not in INDEX_HTML_TEMPLATE
     assert "const allowOverwrite = true;" in INDEX_HTML_TEMPLATE
-    assert "{ allowOverwrite, sliceCommit: !!msg.slice_commit }" in INDEX_HTML_TEMPLATE
+    assert "{ allowOverwrite, sliceCommit: !!msg.slice_commit, reading: msg.reading }" in INDEX_HTML_TEMPLATE
 
 
 def test_index_template_handles_sentence_updated_event():
@@ -1740,7 +1781,7 @@ def test_index_template_uses_backend_stability_for_tentative_tail():
     assert "function updateCommittedTentativeTailFromBackend" in INDEX_HTML_TEMPLATE
     assert "readBackendStability(msg)" in INDEX_HTML_TEMPLATE
     assert "source.stability" in INDEX_HTML_TEMPLATE
-    assert 'rows.push({ sid: "__tail__", zh: tail, en: "" });' in INDEX_HTML_TEMPLATE
+    assert 'rows.push({ sid: "__tail__", zh: tail, en: "", reading: currentTailReading });' in INDEX_HTML_TEMPLATE
 
 
 def test_index_template_uses_stop_only_finish_mode():
@@ -1884,7 +1925,7 @@ def test_backend_has_idle_tail_commit_fallback_for_translation():
 def test_index_template_updates_tail_directly_from_backend_tentative_text():
     assert "const bridgeCandidate = tentativeTail || String(nextText || \"\").trim();" not in INDEX_HTML_TEMPLATE
     assert "if (holdBoundaryTail) {" not in INDEX_HTML_TEMPLATE
-    assert "updateCommittedTentativeTailFromBackend(tentativeTail, stability);" in INDEX_HTML_TEMPLATE
+    assert "updateCommittedTentativeTailFromBackend(tentativeTail, stability, msg.tail_reading);" in INDEX_HTML_TEMPLATE
     assert "function resolveTentativeTail(nextText, committedText, tentativeText){" in INDEX_HTML_TEMPLATE
     assert "window.__subtitleDebug" in INDEX_HTML_TEMPLATE
 
@@ -2206,9 +2247,38 @@ def test_index_template_has_translation_direction_selector_and_ws_control():
 
 def test_index_template_uses_translation_source_language_for_asr_start():
     assert "function selectedAsrLanguage()" in INDEX_HTML_TEMPLATE
-    assert 'return selectedTranslationDirection() === "en2zh" ? "English" : "Chinese";' in INDEX_HTML_TEMPLATE
+    assert "return TRANSLATION_DIRECTIONS[selectedTranslationDirection()].source_language;" in INDEX_HTML_TEMPLATE
     assert "language: selectedAsrLanguage()" in INDEX_HTML_TEMPLATE
     assert "language: selectedLanguage()" not in INDEX_HTML_TEMPLATE
+
+
+@pytest.mark.parametrize("label", ["Japanese", "ja", "ja-JP", "日语", "日文", "日本語"])
+def test_japanese_translation_accepts_kana_and_kanji_sources(label):
+    assert demo_streaming_ws._text_matches_source_language("おはようございます。", label)
+    assert demo_streaming_ws._text_matches_source_language("東京大学", label)
+    assert not demo_streaming_ws._text_matches_source_language("。！？", label)
+
+
+def test_japanese_prompt_translates_to_chinese_without_esv_rewriting():
+    source = "今日は皆さんと一緒に学びます。"
+    prompt = demo_streaming_ws._build_translation_prompt(source, "Japanese", "Chinese", "ja2zh")
+    assert "Japanese文本翻译为Chinese" in prompt
+    assert prompt.endswith(source)
+    assert "English Standard Version" not in prompt
+
+
+def test_japanese_quoted_sentences_keep_closers_with_their_sentence():
+    first = "先生は『今日は皆さんと一緒に学びます。』"
+    second = "質問がある方は手を挙げてください。"
+    assert _split_sentences_and_tail(first + second) == ([first, second], "")
+
+
+def test_long_kana_clause_uses_character_budget_and_japanese_comma():
+    first = "これからみなさんといっしょにゆっくりはなしをききます、"
+    following = "そのあとでしつもんをしてください"
+    completed, tail = _split_translation_units_and_tail(first + following, target_cjk_chars=20)
+    assert completed == [first]
+    assert tail == following
 
 
 def test_index_template_locks_translation_direction_during_active_session():
@@ -2230,7 +2300,7 @@ def test_index_template_supports_scrollable_subtitle_history():
     assert "history_trimmed" in INDEX_HTML_TEMPLATE
 
 
-def test_index_template_has_lane_auto_follow_state_machine():
+def test_index_template_has_reading_auto_follow_state_machine():
     assert "scrollFollowState" in INDEX_HTML_TEMPLATE
     assert "bindSubtitleScrollTracking(" in INDEX_HTML_TEMPLATE
     assert "pauseSubtitleAutoFollow(" in INDEX_HTML_TEMPLATE
@@ -2239,11 +2309,22 @@ def test_index_template_has_lane_auto_follow_state_machine():
     assert "scroll_follow_resumed" in INDEX_HTML_TEMPLATE
 
 
-def test_index_template_has_scroll_to_latest_buttons_per_lane():
-    assert 'id="jumpLatestEn"' in INDEX_HTML_TEMPLATE
-    assert 'id="jumpLatestZh"' in INDEX_HTML_TEMPLATE
-    assert "function updateJumpLatestButtons()" in INDEX_HTML_TEMPLATE
+def test_index_template_has_one_scroll_to_latest_button():
+    assert 'id="jumpReading"' in INDEX_HTML_TEMPLATE
+    assert "function updateJumpLatestButton()" in INDEX_HTML_TEMPLATE
     assert "jump_latest_clicked" in INDEX_HTML_TEMPLATE
+
+
+def test_index_template_uses_natural_reading_flow():
+    assert "text-align: start;" in INDEX_HTML_TEMPLATE
+    assert "text-wrap: wrap;" in INDEX_HTML_TEMPLATE
+    assert "text-wrap: pretty;" not in INDEX_HTML_TEMPLATE
+    assert "subtitle-rise" not in INDEX_HTML_TEMPLATE
+    assert ".reading-pair > :empty" in INDEX_HTML_TEMPLATE
+    assert '(row) => row.en || " "' not in INDEX_HTML_TEMPLATE
+    assert "function captureSubtitleReadingAnchor" in INDEX_HTML_TEMPLATE
+    assert "function restoreSubtitleReadingAnchor" in INDEX_HTML_TEMPLATE
+    assert 'tabindex="0" aria-label="双语对照"' in INDEX_HTML_TEMPLATE
 
 
 def test_index_template_has_persisted_session_context_control():

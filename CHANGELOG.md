@@ -4,8 +4,44 @@ All notable public changes to VoxBridge are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Added a guarded Gufo HIP backend for cached Qwen3-ASR-0.6B on AMD
+  `gfx1151`. The 8024 deployment selects it explicitly. The CLI default
+  remains vLLM and the WebSocket engine ID remains `qwen3-asr`.
+  See [deployment and replay results](docs/releases/2026-12-14-gufo-reading.md)
+  for the required custom worker, comparison limits and rollback procedure.
+- Added per-direction paired, source-only and translation-only browser views.
+  Hold to compare temporarily without restarting capture or changing translation.
+- Added Japanese-to-Chinese (`ja2zh`) capture and translation with forced
+  Japanese Qwen ASR, shared direction metadata for UI/API, and existing Chinese
+  Kokoro playback. Backend punctuation handling includes Japanese quotes,
+  ideographic commas, and character-based kana clause budgets. Chinese-to-English
+  remains the default; the new direction does not load additional model instances.
+
+### Changed
+
+- Replaced independently scrolling subtitle panes and the draggable divider
+  with one reading flow. Paired paragraphs use aligned columns when space and
+  type size permit, otherwise the translation sits directly above its source.
+  Existing split preferences migrate to paired mode without resetting study
+  modes, font sizes or follow lock.
+- The managed translation unit runs llama.cpp in the foreground. The startup
+  probe waits for the configured Hy-MT3-1.8B Q8_0 alias before ASR starts.
+  The translation token cap is 256, separate from the ASR draft budget.
+
 ### Fixed
 
+- Separated visual paragraphs from translation units: complete sentences start
+  paragraphs while stable clauses of the same sentence continue inline. Backend
+  `reading` / `tail_reading` metadata supplies immutable placement, language-aware
+  separators, and display-only sentence boundaries without frontend text parsing.
+  Source commits include the remaining tentative tail atomically, avoiding a
+  duplicated tail during promotion. Display grouping does not alter the raw
+  ASR or translation text, the submission policy or TTS stability gates.
+- Preserved the reading anchor during revisions and bounded history eviction.
+  WebKit viewport reflow no longer masquerades as a request to pause following,
+  and small upward scrolls no longer snap back to the latest paragraph.
 - Measure consecutive VAD silence and cancel energy-only endpoints when Silero
   confirms resumed speech. Keep unfinished Chinese Qwen endings in the same
   decoder state across short pauses; sustained silence and Stop still finalize.

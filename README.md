@@ -2,21 +2,31 @@
 
 VoxBridge 是一个面向会议、新闻和演讲场景的实时语音识别与双语字幕服务。浏览器负责采集音频和显示字幕，本地 AMD 后端负责 Qwen3-ASR 流式状态、切段、句子稳定性和翻译调度。
 
+当前 8024 部署使用 **Gufo HIP + Qwen3-ASR-0.6B**。Gufo 是服务端推理后端，不是替换 Qwen 的新模型。浏览器仍使用 `qwen3-asr`，无需选择引擎。新安装的 CLI 默认仍为 vLLM，详见[切换与验收记录](docs/releases/2026-12-14-gufo-reading.md)。
+
 ## 核心能力
 
 - 支持麦克风输入，以及浏览器“整屏共享 + 系统音频”输入。
-- 支持 `中文 -> 英文` 和 `英文 -> 中文`；启动后锁定方向，避免 ASR 语言与翻译方向漂移。
-- 生产服务固定使用本地 Qwen3-ASR（中英文）；Zipformer XL 的 UI 切换及后端加载均已禁用。
+- 支持 `中文 -> 英文`、`英文 -> 中文` 和 `日文 -> 中文`；启动后锁定方向，避免 ASR 语言与翻译方向漂移。
+- 生产服务固定使用本地 Qwen3-ASR（中文、英文、日文）；Zipformer XL 的 UI 切换及后端加载均已禁用。
 - 每个 WebSocket 会话维护独立的 streaming state；VAD、硬时长轮转、最终 flush 和重叠处理均由后端负责。
 - 使用有界音频队列和背压机制，避免长时间会话无限积压。
 - 浏览器保留短停顿原始 PCM；确认超过 700 ms 的长静音时保留前 400 ms 低能量句尾、把其余静音压缩为有序控制事件，恢复时补送最近 400 ms pre-roll，后端仍独占 VAD、切段和固化决策。
 - 后端静音省算力期间不会把前端静音控制事件送入 ASR；全程只有静音控制事件的 state 也不会在 Stop 时调用 ASR finish。可选 Silero VAD 继续只影响 context 恢复保护，不改变全局在线切段。
 - 后端通过 `sentence_id` 和 `revision` 明确区分新句、稳定修订和对应翻译，前端不使用固定词表猜测稳定性。
 - 支持页面输入会话级专业术语 Context，也支持后端加载有界、分时段的 context schedule。
-- 最近 100 条字幕可滚动查询；默认跟随最新内容，用户手动滚动时暂停自动跟随。
-- 支持上下字幕字体调整、移动端布局、控制栏自动隐藏和返回最新字幕按钮。
 - 可选使用 CPU-only Kokoro-82M，在独立 `/listen` 页面向多个设备广播稳定译文并各自严格 FIFO 朗读。
 - 可选单用户登录、Secure Cookie、结构化字幕 trace 和文本池诊断日志。
+
+## 阅读字幕
+
+页头可随时切换「双语对照」「仅原文」「仅译文」，无需停止识别。浏览器按翻译方向记住选择，不保存字幕内容。旧分区偏好升级后自动回到「双语对照」。
+
+- **双语对照**：译文和原文按后端段落配对、同步滚动。宽度充足时左译文、右原文，首行基线对齐；窄屏或字号较大时在同一段内先显示译文、再显示原文。长段落会减少底部留白，超宽屏限制行长。下一段还在识别时，最新译文仍有标记。
+- **仅原文 / 仅译文**：练习英语时，英译中选「仅原文」，中译英选「仅译文」。按住「按住对照」临时查看另一种语言，松开恢复单语；键盘可聚焦按钮后按住空格或回车。隐藏仅影响显示，不影响翻译调度。
+- 保留最近 100 条字幕。向上滚动暂停跟随，回到底部或点击「回到最新」恢复。开启「始终显示最新」会锁定手动滚动，关闭后可回看。该开关保存在当前浏览器。
+- 完整句子开始新段落，同一句内的稳定子句连续排版，屏幕宽度不足时由浏览器自然换行。后端通过 `reading` / `tail_reading` 提供段落标识、显示文本和连接空白；前端不解析标点或固定词表。子句提交时同步交接剩余尾句，翻译仍按原有稳定单元即时调度，不等待整句完成。
+- 可分别调整译文和原文字号。开始后采集控制栏自动隐藏，阅读模式仍可切换。
 
 ## 工作流程
 
@@ -25,14 +35,11 @@ Browser PCM + audio activity events
   -> WebSocket /ws
   -> bounded audio queue
   -> backend VAD / hard segment rotation
-  -> per-session Qwen3-ASR streaming state
+  -> Qwen3-ASR streaming state (Gufo HIP or vLLM)
   -> sentence_id + revision
   -> OpenAI-compatible translation API
-  -> bilingual subtitle rows
-  -> stable translation HLS queue
-  -> one shared Kokoro synthesis worker
-  -> one continuous AAC/HLS live stream
-  -> native playback on every listener device
+     -> reading / tail_reading -> one synchronized browser reading flow
+     -> stable translation queue -> shared Kokoro worker -> AAC/HLS -> /listen
 ```
 
 浏览器只负责音频传输优化和渲染后端事件，不判断句子边界。小于 700 ms 的短停顿会连同语音原样发送；确认长静音时仅保留前 400 ms 作为低能量句尾保护，其余静音通过 `audio_silence` 推进后端静音时钟而不进入模型。后端在 final 前只补解码尚未送入 ASR 的有界尾音，不在持续静音期间反复推理。生成中的 `partial` 可以变化；已固化句子或长句中的稳定子句通过 `sentence_committed` 创建，通过 `sentence_updated` 更新同一个 `sentence_id`。稳定子句只影响字幕与翻译单元，不会在逗号处切换 ASR state。翻译结果绑定具体 `revision`，过期结果不会覆盖新文本。
@@ -42,7 +49,7 @@ Browser PCM + audio activity events
 - Linux。
 - Python `>=3.10`。
 - `uv`，用于创建和维护项目内 `.venv`。
-- Qwen3-ASR 和 vLLM 支持的 GPU/加速环境；请先按硬件厂商与上游项目说明安装匹配的 Torch、ROCm 或 CUDA 组件。
+- 当前 Gufo 适配器要求 AMD `gfx1151`、匹配的 ROCm 运行库和定制 `gufo-draft`。其他显卡不能直接使用此配置；vLLM 路径需要与 GPU 匹配的 Torch、ROCm 或 CUDA 组件。
 - 可选 OpenAI 兼容翻译 API。
 - VoxBridge 本地服务固定使用端口 `8024`。
 
@@ -87,7 +94,9 @@ uv pip install --python .venv/bin/python --no-deps 'silero-vad==6.2.1'
 
 ## 快速启动（8024）
 
-以下配置适合受信任的本机开发环境，默认不启用登录：
+已经安装用户级服务时，使用 `systemctl --user start voxbridge-8024.service` 启动，使用 `systemctl --user stop voxbridge-8024.service` 停止。不要在服务运行时再手工启动第二个 ASR。
+
+以下为**没有配置 Gufo worker 时的 vLLM 开发示例**，仅适合受信任的本机环境，默认不启用登录。生产 Gufo 启动参数见[部署指南](docs/DEPLOYMENT.md#gufo-hip-profile)。
 
 ```bash
 .venv/bin/python -m voxbridge.cli.demo_streaming_ws \
@@ -126,7 +135,9 @@ pre-roll 只缓存现有门控原本会跳过的音频：恢复推理时重放�
 
 ## 语音识别引擎
 
-当前生产服务固定使用 Qwen3-ASR，支持中文→英文和英文→中文，保留专业术语 Context。采集页不再提供引擎切换；旧浏览器保存的 Zipformer 偏好会迁回 Qwen，其他设备和术语设置保持不变。
+当前生产服务固定使用 Qwen3-ASR，支持中文→英文、英文→中文和日文→中文，保留专业术语 Context。采集页不再提供引擎切换；旧浏览器保存的 Zipformer 偏好会迁回 Qwen，其他设备和术语设置保持不变。
+
+生产配置使用 `--backend gufo`，仅支持本地缓存的 `Qwen/Qwen3-ASR-0.6B` 和单路采集。Gufo 通过私有套接字返回可修订的识别草稿，VoxBridge 继续负责静音判断、段末复核、字幕固化和翻译。这里的单路限制不限制 `/listen` 听众数量。详见[Gufo 构建前提和回放工具](tools/gufo_lab/README.md)。
 
 Zipformer XL 已在 UI 与服务端禁用。即使保留旧模型目录配置，服务也不会检查或加载 XL 权重；显式请求 `zipformer-xl` 会在加载前返回禁用错误。模型源码、磁盘文件和研究用低层测试保留，但不参与生产推理。
 
@@ -136,11 +147,12 @@ Zipformer XL 已在 UI 与服务端禁用。即使保留旧模型目录配置，
 
 ### 当前主线状态与验证记录
 
-- [主线归档说明](docs/releases/2026-09-12-main-handoff.md)：上线范围、保留配置、播放验收边界及回滚点。
+- [Gufo 与同步阅读](docs/releases/2026-12-14-gufo-reading.md)：当前部署参数、验证范围和回滚检查。
+- [9 月主线归档](docs/releases/2026-09-12-main-handoff.md)：此前的 Qwen 生产边界和播放验收记录。
 - [Qwen 本地优化实验](docs/benchmarks/2026-09-12-qwen-local-optimization.md)：较小子句策略未通过质量门槛，生产仅使用 `off/shadow`，不启用实验性 `adaptive`。
 - [讲道断句修复](docs/benchmarks/2026-09-12-qwen-endpoint-fix.md)：恢复人声清零连续静音、保护中文未完尾句，并保留长静音与 Stop 收尾。
 
-本轮主线整理不改变 TTS、HLS、声音、Auto 阈值或翻译提示词。macOS Chrome 的用户现场反馈未发现本次停顿问题；这不等于已完成 iPhone 真机或所有浏览器的一致性验收。
+本次 Gufo 与阅读界面更新不调整 TTS 播放、HLS 或 Auto 选速。浏览器模拟测试不等于 iPhone 真机验收。
 
 ## 翻译与 Context
 
@@ -154,6 +166,8 @@ Zipformer XL 已在 UI 与服务端禁用。即使保留旧模型目录配置，
 ```
 
 中文→英文翻译会强制采用 ESV 的基督教、圣经与神学专业英文用语。该策略只规范术语和可确认的经文措辞，不补全、扩写或用模型记忆改写演讲者原文。
+
+开始前在“翻译方向”中选择 `日文 -> 中文` 即可启用日文通道；默认方向仍为 `中文 -> 英文`。后端会强制将 ASR 语言设为 `Japanese`，将日文原文交给同一个本地翻译 API，返回中文译文。页面继续在上方显示译文、下方显示原文；`/listen` 复用现有中文 Kokoro 朗读，无需加载额外 ASR、翻译或日文 TTS 模型。日文通道不应用中文→英文的 ESV 提示词。
 
 如果兼容 API 需要鉴权，再通过运行时参数提供 `--translation-api-key`；不要把真实 Token 写入仓库、systemd unit 或 shell 历史。
 
@@ -218,8 +232,10 @@ vLLM 的多模态处理器缓存可能同时存在于 API 进程和 EngineCore�
 ## 测试
 
 ```bash
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q tests tools/gufo_lab
 ```
+
+运行浏览器用例需安装 Playwright 和对应的 Chromium、WebKit。Gufo 适配器单元测试使用模拟 worker，不会加载 GPU 模型。若在 Qwen3-ASR 工作区的 VoxBridge 子目录内执行，请使用 `../.venv/bin/python`。
 
 使用真实 16 kHz、单声道、PCM16 WAV 进行 WebSocket 回放：
 

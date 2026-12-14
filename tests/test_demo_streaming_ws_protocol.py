@@ -123,6 +123,81 @@ class _FakeTokenizer:
         return list(str(text or ""))
 
 
+@pytest.mark.parametrize("direction,language,clauses,source_sep,target_sep", [
+    ("zh2en", "Chinese", [
+        "我们今天一同仔细阅读这一段重要的经文并且讨论其中的意义，",
+        "随后用实际行动回应这段经文并且学习彼此关爱。",
+        "接下来我们进入另一段独立讨论并且认真听取每个人的分享。",
+    ], "", " "),
+    ("en2zh", "English", [
+        "Today we carefully read this important passage together and discuss its meaning,",
+        "then we respond with practical actions and learn to care for one another.",
+        "Next we begin a separate discussion and listen carefully to each person's contribution.",
+    ], " ", ""),
+    ("ja2zh", "Japanese", [
+        "今日はこの大切な箇所を一緒に丁寧に読みその意味を考え、",
+        "実際の行動で応え互いを大切にすることを学びます。",
+        "次は別の話題を取り上げ皆さんの意見を丁寧に聞きます。",
+    ], "", ""),
+])
+def test_ws_reading_placement_preserves_raw_translation_units_and_atomic_tail(
+    direction, language, clauses, source_sep, target_sep,
+):
+    source = source_sep.join(clauses)
+
+    class ReadingASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            state.language, state.text = language, source
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            return state
+
+    args = _args()
+    args.stable_clause_target_cjk_chars = 12
+    args.stable_clause_target_latin_words = 8
+    args.early_translation_stable_sec = 0.0
+    args.early_translation_stable_hits = 2
+    translator = _FakeTranslator()
+    app = _create_app(args, ReadingASR(), translator=translator)
+    events = []
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "start", "translation_direction": direction})
+        _receive_until_type(ws, "started")
+        for _ in range(3):
+            ws.send_bytes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
+            _poll_ws_with_ping(ws, events, lambda message: message.get("type") == "partial")
+        live_commits = [e for e in events if e.get("type") == "sentence_committed"]
+        assert live_commits and live_commits[0]["text"] == clauses[0]
+        ws.send_json({"type": "finish", "mode": "stop"})
+        events.extend(_collect_through_final(ws))
+
+    commits = [e for e in events if e.get("type") == "sentence_committed"]
+    assert [e["text"] for e in commits] == clauses
+    assert [call[0] for call in translator.calls] == clauses
+    first_id, _, third_id = [e["sentence_id"] for e in commits]
+    assert [e["reading"]["paragraph_id"] for e in commits] == [first_id, first_id, third_id]
+    assert [e["reading"]["sentence_end"] for e in commits] == [False, True, True]
+    committed = []
+    for event in commits:
+        committed.append(event["text"])
+        visible = "".join(committed) + event["tentative_text"]
+        assert "".join(visible.split()) == "".join(source.split())
+        assert event["reading"]["source_text"] == event["text"]
+        assert event["reading"]["source_separator"] == source_sep
+        assert event["reading"]["translation_separator"] == target_sep
+        assert event["tail_reading"]["source_text"].replace("\n", "").replace(" ", "") == event["tentative_text"].replace(" ", "")
+    translations = [e for e in events if e.get("type") == "sentence_translation"]
+    assert len(translations) == len(commits)
+    for event, commit in zip(translations, commits):
+        assert event["sentence_id"] == commit["sentence_id"]
+        assert event["reading"]["paragraph_id"] == commit["reading"]["paragraph_id"]
+        assert "".join(event["reading"]["translation_text"].split()) == "".join(event["translation"].split())
+    final = next(e for e in reversed(events) if e.get("type") == "final")
+    assert final["tail_reading"]["source_text"] == ""
+
+
 class _FakeASR:
     def __init__(self):
         self.init_calls = []
@@ -473,7 +548,12 @@ def test_ws_vad_keeps_incomplete_chinese_endpoint_in_same_asr_state(
                       "capture_sample_index": 20800})
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            trace_rows = [json.loads(line) for line in Path(args.subtitle_trace_log_file).read_text().splitlines()]
+            # The live writer may not have finished the last JSONL record yet.
+            trace_rows = [
+                json.loads(line)
+                for line in Path(args.subtitle_trace_log_file).read_text().split("\n")[:-1]
+                if line
+            ]
             if any(row.get("event") in {"segment_cut_deferred", "segment_finalize_deferred", "segment_finalize_done"}
                    for row in trace_rows):
                 break
@@ -617,13 +697,165 @@ def test_ws_client_silence_span_drives_backend_vad_cut(monkeypatch):
                 "capture_sample_index": 20800,
             }
         )
-        deadline = time.time() + 2.0
-        while fake_asr.finish_calls < 1 and time.time() < deadline:
+        # Finishing the decoder precedes publishing the endpoint and its new state.
+        deadline = time.monotonic() + 2.0
+        while len(fake_asr.init_calls) < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
 
     assert fake_asr.streaming_calls == 1
     assert fake_asr.finish_calls == 1
     assert len(fake_asr.init_calls) == 2
+
+
+@pytest.mark.parametrize("audio_changes", [False, True])
+def test_ws_vad_retry_reuses_only_identical_canonical_input(monkeypatch, tmp_path, audio_changes):
+    before_flush = "接下来请大家仔细说明这个问题。"
+    after_flush = "接下来请大家仔细说明这个问题，认真讨论。"
+
+    class DeferredASR(_FakeASR):
+        sampling_params = SimpleNamespace(temperature=0.0, max_tokens=32)
+        transcribe_text = "接下来请大家仔细说明这个问题"
+
+        def streaming_transcribe(self, wav, state):
+            super().streaming_transcribe(wav, state)
+            state.language, state.text = "Chinese", before_flush
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            self.finish_calls += 1
+            state.text = after_flush
+            return state
+
+    monkeypatch.setattr(demo_streaming_ws, "_should_skip_stream_decode", lambda **kwargs: False)
+    args = _args()
+    args.segment_final_redecode = True
+    args.final_redecode_on_stop = False
+    args.vad_silence_sec = 0.7
+    args.vad_force_cut_sec = 1.8
+    args.vad_min_slice_sec = 0.5
+    args.vad_min_active_sec = 0.2
+    args.subtitle_trace_log = True
+    trace_path = tmp_path / "retry.jsonl"
+    args.subtitle_trace_log_file = str(trace_path)
+    asr = DeferredASR()
+    events = []
+    with TestClient(_create_app(args, asr, translator=_FakeTranslator())).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        speech = np.full(6400, 20_000, dtype="<i2").tobytes()
+        ws.send_bytes(speech)
+        _receive_until_type(ws, "partial")
+        time.sleep(0.55)
+        ws.send_json({"type": "audio_silence", "duration_ms": 900, "capture_sample_index": 20800})
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and '"event":"segment_finalize_deferred"' not in trace_path.read_text():
+            time.sleep(0.01)
+        assert '"event":"segment_finalize_deferred"' in trace_path.read_text()
+        timeline = 20800
+        if audio_changes:
+            ws.send_bytes(speech)
+            _receive_until_type(ws, "partial")
+            timeline += 6400
+        ws.send_json({"type": "audio_silence", "duration_ms": 1800, "capture_sample_index": timeline + 28800})
+        _poll_ws_with_ping(ws, events, lambda e: e.get("type") == "sentence_translation")
+        ws.send_json({"type": "finish", "mode": "stop"})
+        events.extend(_collect_through_final(ws))
+
+    rows = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    assert len(asr.transcribe_calls) == (2 if audio_changes else 1)
+    assert asr.sampling_params.max_tokens == 32
+    assert sum(e["event"] == "segment_final_redecode_reused" for e in rows) == (0 if audio_changes else 1)
+    assert sum(e["event"] == "segment_final_redecode_skipped" and e["reason"] == "completed_unit_regression"
+               for e in rows) == 2
+    assert [e["text"] for e in events if e.get("type") == "sentence_committed"] == [after_flush]
+
+
+@pytest.mark.parametrize("case", ["quiet-span", "quiet-pcm", "resumed", "not-verified"])
+def test_ws_only_submits_verified_short_carry_during_continued_silence(monkeypatch, tmp_path, case):
+    short = "The reading ends here."
+    following = "We will take a break before the next part of this important meeting."
+    grown = short.rstrip(".") + ", before we turn to the next important topic."
+
+    class ShortPauseASR(_FakeASR):
+        transcribe_language = "English"
+        transcribe_text = short if case != "not-verified" else short.rstrip(".")
+        first_decoded_state = None
+
+        def streaming_transcribe(self, wav, state):
+            super().streaming_transcribe(wav, state)
+            state.language = "English"
+            if self.first_decoded_state is None:
+                self.first_decoded_state = state
+            state.text = short if state is self.first_decoded_state else (grown if case == "resumed" else following)
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            self.finish_calls += 1
+            return state
+
+    monkeypatch.setattr(
+        demo_streaming_ws,
+        "_should_skip_stream_decode",
+        lambda **kw: not kw["in_speech"],
+    )
+    args = _args()
+    args.chunk_size_sec = 0.6
+    args.segment_final_redecode = True
+    args.final_redecode_on_stop = False
+    args.vad_silence_sec = 0.7
+    args.vad_force_cut_sec = 1.8
+    args.vad_min_slice_sec = 0.5
+    args.vad_min_active_sec = 0.2
+    args.segment_overlap_sec = 0.0
+    args.early_translation_stable_hits = 99
+    args.subtitle_trace_log = True
+    args.subtitle_trace_log_file = str(tmp_path / "pause.jsonl")
+    app = _create_app(args, ShortPauseASR(), translator=_FakeTranslator())
+    events = []
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "start", "translation_direction": "en2zh"})
+        _receive_until_type(ws, "started")
+        speech = np.full(6400, 20_000, dtype="<i2").tobytes()
+        ws.send_bytes(speech)
+        _receive_until_type(ws, "partial")
+        time.sleep(0.55)
+        ws.send_json({"type": "audio_silence", "duration_ms": 1800, "capture_sample_index": 35200})
+        ws.send_json({"type": "audio_silence", "duration_ms": 400, "capture_sample_index": 41600})
+        time.sleep(0.1)
+        _poll_ws_with_ping(ws, events, lambda e: e.get("type") == "pong")
+        assert not any(e.get("type") == "sentence_committed" for e in events), events
+        if case == "resumed":
+            ws.send_bytes(speech)
+            _poll_ws_with_ping(ws, events, lambda e: e.get("type") == "partial")
+            ws.send_json({"type": "audio_silence", "duration_ms": 300, "capture_sample_index": 52800})
+        elif case == "quiet-pcm":
+            ws.send_bytes(np.zeros(4800, dtype="<i2").tobytes())
+        else:
+            ws.send_json({"type": "audio_silence", "duration_ms": 300, "capture_sample_index": 46400})
+
+        if case in {"quiet-span", "quiet-pcm"}:
+            translation = _poll_ws_with_ping(ws, events, lambda e: e.get("type") == "sentence_translation")
+            assert short in translation["translation"]
+            ws.send_bytes(speech)
+            _poll_ws_with_ping(ws, events, lambda e: e.get("type") == "partial")
+        else:
+            time.sleep(0.1)
+            _poll_ws_with_ping(ws, events, lambda e: e.get("type") == "pong")
+            assert not any(e.get("type") == "sentence_committed" for e in events)
+
+        ws.send_json({"type": "finish", "mode": "stop"})
+        events.extend(_collect_through_final(ws))
+
+    expected = {
+        "quiet-span": [short, following],
+        "quiet-pcm": [short, following],
+        "resumed": [grown],
+        "not-verified": [short.rstrip(".")],
+    }
+    assert [e["text"] for e in events if e.get("type") == "sentence_committed"] == expected[case]
+    traces = [json.loads(line) for line in Path(args.subtitle_trace_log_file).read_text().splitlines()]
+    carry_commits = [e for e in traces if e["event"] == "verified_pause_carry_commit"]
+    assert [e["silence_ms"] for e in carry_commits] == ([2500] if case.startswith("quiet-") else [])
 
 
 def test_ws_vad_cut_preserves_deferred_prefix_when_next_segment_has_no_overlap(
@@ -3461,6 +3693,7 @@ def test_ws_tts_jobs_follow_source_order_and_precede_final():
         ("zh2en", "中文", "英文", "English"),
         ("en2zh", "中文", "英文", "Chinese"),
         ("zh2en", "中文", "英语", "English"),
+        ("ja2zh", "日语", "中文", "Chinese"),
     ),
 )
 def test_ws_tts_jobs_use_canonical_language_for_localized_translation_labels(
@@ -7522,6 +7755,66 @@ def test_ws_supports_runtime_translation_direction_switch():
     _, src_lang, tgt_lang = translator.calls[-1]
     assert src_lang == "English"
     assert tgt_lang == "Chinese"
+
+
+@pytest.mark.parametrize("start_payload", [
+    {"translation_direction": "ja2zh", "language": "English"},
+    {"translation_direction": "ja->zh"},
+    {"language": "Japanese"},
+])
+def test_ws_japanese_start_locks_language_and_preserves_all_translation_sources(start_payload):
+    class JapaneseASR(_FakeASR):
+        sentences = (
+            "今日は皆さんと一緒に学びます。",
+            "わからないことがあれば質問してください。",
+        )
+
+        def streaming_transcribe(self, wav, state):
+            state.audio_accum = np.concatenate([state.audio_accum, wav])
+            state.language = state.force_language
+            state.text = "".join(self.sentences)
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            self.finish_calls += 1
+            return state
+
+    asr = JapaneseASR()
+    args = _args()
+    args.final_redecode_on_stop = False
+    translator = _FakeTranslator()
+    app = _create_app(args, asr, translator=translator)
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ready = ws.receive_json()
+        assert "Japanese" in ready["asr_engines"][0]["languages"]
+        ws.send_json({"type": "start", **start_payload})
+        started = _receive_until_type(ws, "started")
+        assert started["language"] == "Japanese"
+        assert started["translation_direction"] == "ja2zh"
+        assert started["translation_source_language"] == "Japanese"
+        assert started["translation_target_language"] == "Chinese"
+        ws.send_bytes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
+        _receive_until_type(ws, "partial")
+        ws.send_json({"type": "finish", "mode": "stop"})
+        events = _collect_through_final(ws)
+
+    assert asr.init_calls[-1]["language"] == "Japanese"
+    assert {call[0] for call in translator.calls} == set(asr.sentences)
+    assert all(call[1:] == ("Japanese", "Chinese") for call in translator.calls)
+    assert events[-1]["text"] == "".join(asr.sentences)
+
+
+def test_ws_japanese_direction_switch_resolves_localized_labels():
+    args = _args()
+    args.translation_source_language = "日语"
+    args.translation_target_language = "中文"
+    with TestClient(_create_app(args, _FakeASR())).websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "set_translation_direction", "translation_direction": "ja2zh"})
+        changed = _receive_until_type(ws, "translation_direction")
+        assert changed["translation_direction"] == "ja2zh"
+        assert changed["translation_source_language"] == "日语"
+        assert changed["translation_target_language"] == "中文"
 
 
 def test_ws_preserves_zh2en_policy_direction_after_latin_source_autofallback():

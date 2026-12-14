@@ -25,7 +25,7 @@ def install_transport(page, *, hold=False, fail=False, hold_final=False):
           if (msg.type === 'start') {
             window.__starts.push(msg);
             const complete = () => this.emit(fail ? {type:'error',message:'XL load failed'} :
-              {type:'started', asr_engine:msg.asr_engine, language:'Chinese',
+              {type:'started', asr_engine:msg.asr_engine, language:msg.language,
                translation_direction:msg.translation_direction, asr_context_active:false});
             if (hold) {
               this.emit({type:'asr_loading',asr_engine:'zipformer-xl'});
@@ -61,6 +61,26 @@ def test_english_direction_and_unknown_saved_engine_keep_qwen(main_page):
     assert page.locator("select#asrEngine").count() == 0
     assert page.locator("#translationDirectionSelect").input_value() == "en2zh"
     assert page.evaluate("localStorage.getItem('voxbridge_asr_engine')") == "qwen3-asr"
+
+
+@pytest.mark.parametrize("source", ["mic", "system"])
+def test_japanese_direction_persists_and_starts_with_japanese_asr(main_page, source):
+    page = main_page
+    page.locator("#translationDirectionSelect").select_option("ja2zh")
+    page.reload()
+    assert page.locator("#translationDirectionSelect").input_value() == "ja2zh"
+    install_transport(page)
+    page.locator("#inputSourceSelect").select_option(source)
+    page.locator("#btnStart").click()
+    page.wait_for_function("window.__starts.length === 1 && window.__subtitleDebug.getState().running")
+    assert page.evaluate("window.__starts[0].translation_direction") == "ja2zh"
+    assert page.evaluate("window.__starts[0].language") == "Japanese"
+    assert page.locator("#translationDirectionSelect").input_value() == "ja2zh"
+    assert page.locator("#translationDirectionSelect").is_disabled()
+    page.locator("#controlReveal").click()
+    page.locator("#btnStop").click()
+    page.wait_for_function("!document.querySelector('#translationDirectionSelect').disabled")
+    assert page.locator("#translationDirectionSelect").input_value() == "ja2zh"
 
 
 @pytest.mark.parametrize("source", ["mic", "system"])

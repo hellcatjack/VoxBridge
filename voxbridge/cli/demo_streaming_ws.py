@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Browser microphone streaming demo over WebSocket (vLLM backend).
+Browser microphone streaming demo over WebSocket.
 """
 import argparse
 import asyncio
@@ -50,12 +50,17 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from voxbridge.asr import ASREngineRegistry, EngineBinding
 from voxbridge.asr.text import StablePrefixGate, split_unpunctuated_chinese
+from voxbridge.translation_directions import (
+    TRANSLATION_DIRECTIONS,
+    normalize_translation_direction,
+)
 from voxbridge.streaming.backpressure import QueueBackpressureController
 from voxbridge.streaming.context_schedule import (
     ContextSchedule,
     normalize_session_context_terms,
 )
 from voxbridge.streaming.segment_policy import SegmentPolicy
+from voxbridge.streaming.reading_flow import format_reading_text, reading_placement
 from voxbridge.streaming.submission_policy import DecodeObservation, PendingClausePolicy, StableCandidate
 from voxbridge.streaming.text_pool import dedup_segment_join, trim_prefix_overlap
 from voxbridge.streaming.vad_support import AudioPreRollBuffer, create_silero_onnx_observer
@@ -91,10 +96,10 @@ from voxbridge.tts.kokoro_onnx import (
 SAMPLE_RATE = 16000
 logger = logging.getLogger(__name__)
 SENTENCE_BOUNDARY_PATTERN = re.compile(
-    r"[。！？!?…]+[\"'”’)\]）】》]*|\.+[\"'”’)\]）】》]*(?=\s|$|[\u3400-\u9fff])"
+    r"[。！？!?…]+[\"'”’)\]）】》」』]*|\.+[\"'”’)\]）】》」』]*(?=\s|$|[\u3040-\u30ff\u3400-\u9fff])"
 )
-SOFT_CLAUSE_BOUNDARY_PATTERN = re.compile(r"[,，;；:：][\"'”’)\]）】》]*")
-SENTENCE_CLOSER_CHARS = "\"'”’)]）】》"
+SOFT_CLAUSE_BOUNDARY_PATTERN = re.compile(r"[,，、;；:：][\"'”’)\]）】》」』]*")
+SENTENCE_CLOSER_CHARS = "\"'”’)]）】》」』"
 INITIALS_ABBREVIATION_PATTERN = re.compile(r"(?:\b[A-Za-z]\.){2,}$")
 MIN_CJK_SENTENCE_CHARS = 10
 _INSTANCE_LOCK_HANDLE: Optional[Any] = None
@@ -749,6 +754,14 @@ def _has_cjk(text: str) -> bool:
     return bool(re.search(r"[\u3400-\u9fff]", str(text or "")))
 
 
+def _has_japanese_kana(text: str) -> bool:
+    return bool(re.search(r"[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9d]", str(text or "")))
+
+
+def _has_cjk_script(text: str) -> bool:
+    return _has_cjk(text) or _has_japanese_kana(text)
+
+
 def _has_latin(text: str) -> bool:
     return bool(re.search(r"[A-Za-z]", str(text or "")))
 
@@ -767,6 +780,11 @@ def _is_english_label(text: Any) -> bool:
     return ("english" in ln) or ("英文" in ln) or (ln in {"en", "en-us", "en-gb"})
 
 
+def _is_japanese_label(text: Any) -> bool:
+    ln = str(text or "").strip().lower()
+    return ln in {"japanese", "ja", "ja-jp", "日文", "日语", "日本語"}
+
+
 def _text_matches_source_language(text: str, source_language: str) -> bool:
     src = str(text or "").strip()
     if not src:
@@ -775,6 +793,8 @@ def _text_matches_source_language(text: str, source_language: str) -> bool:
         return _has_cjk(src)
     if _is_english_label(source_language):
         return _has_latin(src)
+    if _is_japanese_label(source_language):
+        return _has_cjk_script(src) or _has_latin(src)
     return True
 
 
@@ -857,7 +877,7 @@ def _split_sentences_and_tail(text: str) -> Tuple[List[str], str]:
         if carry:
             cur = _join_segments([carry, cur])
             carry = ""
-        if _has_cjk(cur) and len(cur) < MIN_CJK_SENTENCE_CHARS:
+        if _has_cjk_script(cur) and len(cur) < MIN_CJK_SENTENCE_CHARS:
             carry = cur
             continue
         sentences.append(cur)
@@ -909,7 +929,7 @@ def _split_translation_units_and_tail(
     completed: List[str] = []
 
     for sentence in sentences:
-        use_cjk = _has_cjk(sentence)
+        use_cjk = _has_cjk_script(sentence)
         target = int(target_cjk_chars if use_cjk else target_latin_words)
         clauses, remainder = _split_long_clause_text(
             sentence,
@@ -921,7 +941,7 @@ def _split_translation_units_and_tail(
             completed.append(remainder)
 
     if tail:
-        use_cjk = _has_cjk(tail)
+        use_cjk = _has_cjk_script(tail)
         target = int(target_cjk_chars if use_cjk else target_latin_words)
         clauses, tail = _split_long_clause_text(
             tail,
@@ -1039,6 +1059,27 @@ def _translation_unit_boundary_kind(text: str) -> str:
     if soft_matches and int(soft_matches[-1].end()) == len(src):
         return "stable_clause"
     return "tail"
+
+
+def _reading_text(text: str) -> str:
+    source = str(text or "").strip()
+    return format_reading_text(
+        source,
+        (end for _, end, _ in _iter_sentence_boundaries(source, SENTENCE_BOUNDARY_PATTERN)),
+    )
+
+
+def _reading_sentence_end(text: str) -> bool:
+    source = str(text or "").strip()
+    for start, end, _ in _iter_sentence_boundaries(source, SENTENCE_BOUNDARY_PATTERN):
+        if end == len(source):
+            # Unknown following speech must not turn initials into a visual sentence end.
+            return not _is_abbreviation_period_boundary(source + " \0", start, end)
+    return False
+
+
+def _reading_separator(language: str) -> str:
+    return "" if _is_chinese_label(language) or _is_japanese_label(language) else " "
 
 
 def _count_tokenizer_tokens(tokenizer: Any, text: str) -> Optional[int]:
@@ -2274,13 +2315,26 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       gap: 10px;
     }
 
+    .page-header{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+    }
+
+    .page-actions{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
     h1{
       margin:0;
       font-size: 16px;
       letter-spacing: .8px;
       font-weight: 700;
       color:#344239;
-      padding-right: 80px;
     }
 
     .row{ display:flex; gap:10px; align-items:center; flex-wrap: wrap; }
@@ -2288,6 +2342,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     .control-bar{
       align-self: start;
       min-height: 0;
+      max-height: 40vh;
+      overflow-y: auto;
+      scrollbar-width: thin;
     }
 
     .card.controls-hidden .control-bar{
@@ -2487,18 +2544,20 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       box-shadow: 0 0 0 2px rgba(82, 126, 114, 0.16);
     }
 
-    .control-reveal{
-      position: absolute;
-      top: 10px;
-      right: 14px;
-      z-index: 6;
-      display: none;
+    .control-reveal,
+    .follow-lock{
       border-radius: 999px;
-      padding: 6px 11px;
+      padding: 6px 10px;
+      min-height: 34px;
+      font-size: 12px;
+      white-space: nowrap;
       background: rgba(255, 255, 247, 0.84);
       color: #4f685b;
       border-color: rgba(120, 145, 112, 0.36);
-      backdrop-filter: blur(10px);
+    }
+
+    .control-reveal{
+      display: none;
     }
 
     .card.controls-hidden .control-reveal{
@@ -2507,51 +2566,98 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       justify-content: center;
     }
 
+    .follow-lock[aria-pressed="true"]{
+      background: #dfede2;
+      color: #285648;
+      border-color: var(--accent);
+    }
+
+    .reading-modes{
+      display: flex;
+      gap: 2px;
+      background: #e8efe5;
+      border: 1px solid #d5e1d2;
+      border-radius: 13px;
+      padding: 3px;
+    }
+    .reading-modes button{
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 7px;
+      flex: 1 0 auto;
+      background: transparent;
+      border: none;
+      color: #475d51;
+      font-size: 13px;
+      min-height: 34px;
+      padding: 6px 14px;
+      box-shadow: none;
+    }
+    .reading-modes svg{
+      width: 17px; height: 17px;
+      fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round;
+    }
+    .reading-modes button:hover{ background: #f7fbf5; }
+    .reading-modes [aria-pressed="true"], .reading-modes [aria-pressed="true"]:hover{
+      background: #315f54;
+      color: #fffdf6;
+      box-shadow: 0 2px 5px #18453426;
+    }
+    .page-header button:focus-visible, .compare-hold:focus-visible{
+      outline: 2px solid #97632d;
+      outline-offset: 2px;
+    }
+
     .subtitle-stage{
+      --target-size: var(--subtitle-top-font-size, clamp(min(21px, max(19px, 5.8vw)), 1.24vw + 10px, 36px));
+      --source-size: var(--subtitle-bottom-font-size, clamp(min(17px, max(16px, 4.6vw)), 1.04vw + 8px, 29px));
+      /* The column breakpoint scales with whichever language has the larger type. */
+      font-size: max(var(--target-size), var(--source-size));
       position: relative;
-      border:1px solid rgba(118, 139, 109, 0.24);
+      container-type: size;
+      min-height: 0;
+      min-width: 0;
+      overflow: hidden;
+      background: linear-gradient(150deg, #fbfcf6, #edf4ea);
+      border: 1px solid #cddccc;
       border-radius: 14px;
-      overflow: hidden;
-      background:
-        linear-gradient(180deg, rgba(255, 255, 252, 0.54) 0%, rgba(238, 246, 233, 0.8) 62%, rgba(229, 239, 224, 0.92) 100%),
-        radial-gradient(circle at 50% -10%, rgba(255, 255, 255, 0.92), transparent 58%),
-        linear-gradient(180deg, #f4f8ef, #e8f0e4);
-      min-height: 0;
-      height: 100%;
-      display: grid;
-      grid-template-rows: 2fr 1fr;
-      align-items: stretch;
-      padding: 0;
-      gap: 0;
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
-    }
-
-    .subtitle-lane{
-      position: relative;
-      min-height: 0;
-      overflow: hidden;
-    }
-
-    .subtitle-lane + .subtitle-lane{
-      border-top: 1px solid rgba(118, 139, 109, 0.2);
     }
 
     .subtitle-stack{
+      --end-room: clamp(56px, 23cqh, 220px);
+      --measure: min(46em, 1280px);
+      display: flex;
+      flex-direction: column;
+      padding: 8px max(2%, (100% - var(--measure)) / 2) min(var(--end-room), var(--room-left, 100%));
+      overscroll-behavior: contain;
+      scrollbar-gutter: stable;
       width: 100%;
       height: 100%;
-      text-align: center;
+      text-align: start;
       white-space: pre-wrap;
-      line-height: 2.3;
-      word-break: break-word;
+      word-break: normal;
       overflow-wrap: anywhere;
-      text-wrap: pretty;
+      text-wrap: wrap;
+      overflow-anchor: none;
       user-select: text;
       overflow-y: auto;
       overflow-x: hidden;
       scrollbar-width: thin;
       scrollbar-color: rgba(93, 119, 101, 0.28) transparent;
-      -ms-overflow-style: none;
-      padding: 10px 10px 14px;
+    }
+
+    .subtitle-stage.follow-locked .subtitle-stack{
+      overflow-y: hidden;
+    }
+
+    .subtitle-stage.has-earlier::after{
+      content: "";
+      position: absolute;
+      inset: 0 0 auto;
+      height: min(1.1em, 7cqh);
+      background: linear-gradient(#f7faf3, transparent);
+      pointer-events: none;
     }
 
     .subtitle-stack::-webkit-scrollbar{
@@ -2566,11 +2672,6 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
 
     .subtitle-stack::-webkit-scrollbar-track{
       background: transparent;
-    }
-
-    .subtitle-line{
-      display: block;
-      min-height: 1.2em;
     }
 
     .jump-latest{
@@ -2602,45 +2703,101 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       background: rgba(255, 255, 255, 0.96);
     }
 
-    .line-enter{
-      animation: subtitle-rise 220ms cubic-bezier(0.2, 0.9, 0.25, 1.0);
-    }
+    #lang{ display: none; }
 
-    @keyframes subtitle-rise{
-      from{
-        opacity: 0;
-        transform: translateY(12px);
+    .reading-pair{
+      position: relative;
+      flex: none;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      align-items: first baseline;
+      gap: .28em;
+      padding: clamp(10px, 1.9cqh, 22px) clamp(12px, 1.6cqw, 28px);
+      line-height: 1.55;
+      border-bottom: 1px solid #68887135;
+    }
+    .reading-pair:first-child{ margin-block-start: auto; }
+    .reading-pair:last-child{
+      border-color: transparent;
+      background: linear-gradient(105deg, #dbecdf, #e4efe4);
+      border-radius: 4px 12px 12px 4px;
+      box-shadow: inset 4px 0 #3c7c68;
+    }
+    .reading-pair.latest-translation:not(:last-child){
+      background: linear-gradient(90deg, #e1eee0, transparent 76%);
+      box-shadow: inset 4px 0 #79a38b;
+    }
+    .reading-pair > :empty{ display: none; }
+    .pair-target{
+      font-size: var(--target-size);
+      font-weight: 650;
+      color: #1c3932;
+    }
+    .pair-source{
+      font-size: var(--source-size);
+      font-weight: 500;
+      color: #486057;
+    }
+    [data-view="source"] .pair-source{
+      font-size: var(--subtitle-bottom-font-size, clamp(20px, 1.24vw + 10px, 34px));
+      color: #203c32;
+    }
+    [data-view="paired"] .subtitle-stack{ --measure: min(30em, 1040px); }
+    @container (min-width: 32em) and (min-width: 680px){
+      [data-view="paired"] .subtitle-stack{ --measure: min(48em, max(1680px, 32em)); }
+      [data-view="paired"] .reading-pair{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        column-gap: clamp(28px, 4cqw, 68px);
       }
-      to{
-        opacity: 1;
-        transform: translateY(0);
+      [data-view="paired"] .reading-pair::after{
+        content: "";
+        position: absolute;
+        inset: .64em auto .64em 50%;
+        width: 1px;
+        background: #51736530;
+      }
+      [data-view="paired"] .pair-source{ grid-area: 1 / 2; }
+      [data-view="paired"] .reading-pair:last-child:has(.pair-target:empty){
+        background: linear-gradient(90deg, transparent 48%, #dcece1 57%);
+        box-shadow: inset -4px 0 #3c7c68;
+        border-radius: 12px 4px 4px 12px;
       }
     }
-
-    #translation{
-      min-height: 52px;
-      font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", sans-serif;
-      font-size: var(--subtitle-top-font-size, clamp(28px, 3.3vw, 42px));
-      font-weight: 750;
-      color: #1f302b;
-      letter-spacing: 0.02em;
-      text-shadow: 0 1px 0 rgba(255, 255, 255, 0.76);
+    @container (max-width: 520px){
+      .subtitle-stack{ --end-room: clamp(54px, 17cqh, 124px); padding-inline: 1.3%; }
+      .reading-pair{ line-height: 1.48; padding-inline: 11px; }
+      .pair-target{ text-wrap: balance; }
     }
-
-    #text{
-      min-height: 34px;
-      font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-      font-size: var(--subtitle-bottom-font-size, clamp(16px, 2.25vw, 26px));
-      font-weight: 560;
-      color: #526644;
-      text-shadow: 0 1px 0 rgba(255, 255, 255, 0.78);
+    @container (max-height: 360px){
+      .reading-pair{ padding-block: 6px; line-height: 1.4; }
+      [data-view="paired"] .subtitle-stack{ --end-room: 10cqh; }
     }
-
-    #lang{
-      display: none;
+    .compare-hold:not([hidden]){
+      position: absolute;
+      left: 50%;
+      bottom: 12px;
+      transform: translateX(-50%);
+      border-radius: 999px;
+      color: #315f54;
+      background: #fcfdf8;
+      padding: 9px 20px;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: none;
+    }
+    .compare-hold[aria-pressed="true"]{ color: white; background: #315f54; }
+    @container (max-width: 360px){
+      .compare-hold:not([hidden]){ left: 12px; transform: none; }
+    }
+    @media (max-width: 760px){
+      .reading-modes{ order: 3; width: 100%; }
+      .reading-modes button{ padding-inline: 4px; }
     }
 
     @media (max-width: 720px){
+      .reading-modes button{ gap: 4px; font-size: 12px; }
+      .reading-modes svg{ width: 14px; height: 14px; }
       .card{
         height: 100svh;
         min-height: 100svh;
@@ -2650,11 +2807,11 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       h1{
         font-size: 14px;
         letter-spacing: .5px;
-        padding-right: 66px;
       }
       .control-bar{
         align-items: stretch;
         gap: 8px;
+        max-height: 48dvh;
       }
       .control-bar button,
       .control-bar .listener-link{
@@ -2683,28 +2840,27 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       .direction-select select{
         max-width: 62%;
       }
+      .font-size-control{
+        flex-basis: calc(50% - 4px);
+        gap: 4px;
+      }
       .font-size-control input{
         width: 72px;
+        max-width: 50%;
+        min-width: 0;
       }
-      .subtitle-stage{
-        min-height: 0;
-        height: 100%;
-      }
-      .subtitle-stack{
-        padding: 8px 7px 12px;
-        line-height: 2.05;
-      }
-      #translation{
-        font-size: var(--subtitle-top-font-size, clamp(22px, 7vw, 32px));
-      }
-      #text{
-        font-size: var(--subtitle-bottom-font-size, clamp(14px, 4.8vw, 20px));
-      }
-      .control-reveal{
-        top: 8px;
-        right: 10px;
-        padding: 5px 9px;
-      }
+    }
+    @media (max-width: 380px){
+      .reading-modes svg{ display: none; }
+      .page-actions{ margin-left: auto; }
+    }
+    @media (max-width: 345px){
+      .card.controls-hidden h1{ display: none; }
+    }
+    @media (max-height: 480px) and (min-width: 540px){
+      .card.controls-hidden h1{ display: none; }
+      .card.controls-hidden .reading-modes{ order: 0; width: auto; }
+      .card.controls-hidden{ padding-block: 5px; gap: 5px; }
     }
 
     @supports (height: 100dvh){
@@ -2720,8 +2876,24 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
 <body>
   <div class="wrap">
     <div id="appCard" class="card">
-      <h1>语音识别与翻译</h1>
-      <button id="controlReveal" class="control-reveal" type="button" hidden aria-controls="controlBar" aria-expanded="false">控制</button>
+      <header class="page-header">
+        <h1>语音识别与翻译</h1>
+        <div class="reading-modes" role="group" aria-label="字幕阅读方式">
+          <button type="button" data-mode="paired" title="同一段的译文和原文放在一起">
+            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h5m4 0h5M3 10h5m4 0h5M3 15h3m6 0h3"/></svg>双语对照
+          </button>
+          <button type="button" data-mode="source" title="隐藏译文，练习听读">
+            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 9v2m3-5v8m4-11v14m4-11v8m3-5v2"/></svg>仅原文
+          </button>
+          <button type="button" data-mode="target" title="隐藏原文，只阅读翻译">
+            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h9"/></svg>仅译文
+          </button>
+        </div>
+        <div class="page-actions">
+          <button id="subtitleFollowLock" class="follow-lock" type="button" aria-pressed="false">始终显示最新</button>
+          <button id="controlReveal" class="control-reveal" type="button" hidden aria-controls="controlBar" aria-expanded="false">控制</button>
+        </div>
+      </header>
 
       <div id="controlBar" class="row control-bar">
         <button id="btnStart" class="primary">Start</button>
@@ -2737,8 +2909,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         <label class="direction-select" for="translationDirectionSelect">
           <span id="translationDirectionLabel">翻译方向</span>
           <select id="translationDirectionSelect">
-            <option value="zh2en">中文 -> 英文</option>
-            <option value="en2zh">英文 -> 中文</option>
+            __TRANSLATION_DIRECTION_OPTIONS__
           </select>
         </label>
         <div class="direction-select" aria-label="语音识别引擎">
@@ -2750,12 +2921,12 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
           <span><strong>Listen on your phone</strong><small>Scan for live translated audio</small></span>
         </a>
         <label class="font-size-control" for="subtitleTopFontInput">
-          <span>上方字号</span>
-          <input id="subtitleTopFontInput" aria-label="上方字幕字号" type="number" min="18" max="72" step="1" inputmode="numeric" placeholder="自动" />
+          <span>译文字号</span>
+          <input id="subtitleTopFontInput" aria-label="译文字号" type="number" min="18" max="72" step="1" inputmode="numeric" placeholder="自动" />
         </label>
         <label class="font-size-control" for="subtitleBottomFontInput">
-          <span>下方字号</span>
-          <input id="subtitleBottomFontInput" aria-label="下方字幕字号" type="number" min="12" max="56" step="1" inputmode="numeric" placeholder="自动" />
+          <span>原文字号</span>
+          <input id="subtitleBottomFontInput" aria-label="原文字号" type="number" min="12" max="56" step="1" inputmode="numeric" placeholder="自动" />
         </label>
         <label class="context-control" for="asrContextInput">
           <span>专业术语 Context</span>
@@ -2769,15 +2940,10 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         </label>
       </div>
 
-      <div class="subtitle-stage">
-        <div class="subtitle-lane">
-          <div id="translation" class="subtitle-stack"></div>
-          <button id="jumpLatestEn" class="jump-latest" type="button" hidden>最新</button>
-        </div>
-        <div class="subtitle-lane">
-          <div id="text" class="subtitle-stack"></div>
-          <button id="jumpLatestZh" class="jump-latest" type="button" hidden>最新</button>
-        </div>
+      <div id="subtitleStage" class="subtitle-stage" data-view="paired">
+        <div id="readingFlow" class="subtitle-stack" tabindex="0" aria-label="双语对照"></div>
+        <button id="compareHold" class="compare-hold" type="button" aria-pressed="false" hidden>按住对照</button>
+        <button id="jumpReading" class="jump-latest" type="button" hidden>回到最新</button>
       </div>
       <div id="lang">-</div>
     </div>
@@ -2793,11 +2959,13 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   const WEBSOCKET_DRAIN_TIMEOUT_MS = 4000;
   const STOP_FINAL_TIMEOUT_MS = 120000;
   const MAX_SUBTITLE_HISTORY = 100;
-  const MAX_VISIBLE_ROWS_ZH = 4;
-  const MAX_VISIBLE_ROWS_EN = MAX_VISIBLE_ROWS_ZH + 2;
-  const SUBTITLE_SCROLL_BOTTOM_EPSILON_PX = 24;
+  const SUBTITLE_SCROLL_BOTTOM_EPSILON_PX = 1;
+  const SUBTITLE_SCROLL_EASE_MS = 70;
+  const SUBTITLE_SCROLL_VIEWPORT_MS = 200;
   const SUBTITLE_TOP_FONT_KEY = "voxbridge_subtitle_top_font_px";
   const SUBTITLE_BOTTOM_FONT_KEY = "voxbridge_subtitle_bottom_font_px";
+  const SUBTITLE_FOLLOW_LOCK_KEY = "voxbridge_subtitle_follow_lock";
+  const TRANSLATION_DIRECTIONS = __TRANSLATION_DIRECTIONS__;
   const ASR_CONTEXT_MAX_TERMS = __ASR_CONTEXT_MAX_TERMS__;
   const ASR_CONTEXT_MAX_CHARS = __ASR_CONTEXT_MAX_CHARS__;
   const ASR_CONTEXT_STORAGE_KEY = "voxbridge_asr_context_terms";
@@ -2819,10 +2987,14 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   const btnStop = $("btnStop");
   const statusEl = $("status");
   const langEl = $("lang");
-  const textEl = $("text");
-  const translationEl = $("translation");
-  const jumpLatestEn = $("jumpLatestEn");
-  const jumpLatestZh = $("jumpLatestZh");
+  const subtitleStage = $("subtitleStage");
+  const readingFlow = $("readingFlow");
+  const readingButtons = [...document.querySelectorAll(".reading-modes button")];
+  const compareHold = $("compareHold");
+  const jumpReading = $("jumpReading");
+  let readingMode = "paired";
+  let comparing = false;
+  const subtitleFollowLock = $("subtitleFollowLock");
   const inputSourceSelect = $("inputSourceSelect");
   const inputSourceLabel = $("inputSourceLabel");
   const translationDirectionSelect = $("translationDirectionSelect");
@@ -2832,7 +3004,6 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   const subtitleTopFontInput = $("subtitleTopFontInput");
   const subtitleBottomFontInput = $("subtitleBottomFontInput");
   const asrContextInput = $("asrContextInput");
-  const rawTextEl = $("rawText");
   const languageSelect = $("languageSelect");
   const toggleEchoCancellation = $("toggleEchoCancellation");
   const toggleNoiseSuppression = $("toggleNoiseSuppression");
@@ -2854,11 +3025,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   let currentSegmentText = "";
   let subtitleSentencePairs = [];
   let currentTextTail = "";
+  let currentTailReading = null;
   let currentTranslationTail = "";
-  let zhLineNodes = new Map();
-  let enLineNodes = new Map();
-  let rawAsrText = "";
-  let rawAsrLastSnapshot = "";
   let lastPartialSeq = 0;
   let awaitingFinal = false;
   let pendingFinalResolve = null;
@@ -2882,11 +3050,11 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   let activeContextMetadata = null;
   let asrEngineDescriptors = null;
   let controlsLocked = false;
-  const autoScrollRaf = new WeakMap();
-  const scrollFollowState = {
-    zh: { follow: true, autoScrolling: false },
-    en: { follow: true, autoScrolling: false },
-  };
+  let subtitleFollowLocked = false;
+  const scrollFollowState = {follow: true, autoScrolling: false, programmaticTop: null};
+  let scrollJob = null;
+  let scrollRemainder = 0;
+  let historyAnchors = [];
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -2976,6 +3144,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     const prev = appCard.classList.contains("controls-hidden");
     clearControlAutoHideTimer();
     appCard.classList.toggle("controls-hidden", next);
+    if (prev && !next) controlBar.scrollTop = 0;
     controlBar.setAttribute("aria-hidden", next ? "true" : "false");
     if (controlReveal) {
       controlReveal.hidden = !next;
@@ -3014,6 +3183,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       traceSubtitle("tail_cleared", { by: "clearCommittedTentativeTailNow", prevLen: currentTextTail.length });
     }
     currentTextTail = "";
+    currentTailReading = null;
   }
 
   function readBackendStability(msg){
@@ -3031,8 +3201,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     };
   }
 
-  function updateCommittedTentativeTailFromBackend(tailText, stability){
+  function updateCommittedTentativeTailFromBackend(tailText, stability, reading = null){
     const nextTail = String(tailText || "").trim();
+    const nextReading = readReadingMetadata(reading);
     const signal = stability && typeof stability === "object" ? stability : { hasSignal: false, isStable: false, phase: "" };
     if (nextTail) {
       if (nextTail !== currentTextTail) {
@@ -3044,10 +3215,12 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         });
       }
       currentTextTail = nextTail;
+      currentTailReading = nextReading;
       return;
     }
     if (!currentTextTail) {
       currentTextTail = "";
+      currentTailReading = nextReading;
       return;
     }
 
@@ -3060,6 +3233,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         reason: String(signal.reason || ""),
       });
       currentTextTail = "";
+      currentTailReading = nextReading;
       return;
     }
     traceSubtitle("tail_kept_unstable", {
@@ -3104,7 +3278,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
 
   function normalizeTranslationDirection(raw){
     const text = String(raw || "").trim().toLowerCase();
-    if (text === "en2zh" || text === "en->zh") return "en2zh";
+    for (const [direction, config] of Object.entries(TRANSLATION_DIRECTIONS)) {
+      if (text === direction || config.aliases.includes(text)) return direction;
+    }
     return "zh2en";
   }
 
@@ -3207,6 +3383,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     const normalized = normalizeTranslationDirection(direction);
     const prev = translationDirection;
     translationDirection = normalized;
+    if (prev !== normalized && !options.silent) restoreReadingMode();
     if (translationDirectionSelect) {
       translationDirectionSelect.value = normalized;
     }
@@ -3266,22 +3443,18 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     return { top, bottom };
   }
 
-  function subtitleComputedFontPx(element){
-    if (!element || typeof getComputedStyle !== "function") return "";
-    const value = Number.parseFloat(getComputedStyle(element).fontSize || "");
-    if (!Number.isFinite(value)) return "";
-    return String(Math.round(value));
+  function subtitleComputedFontPx(selector){
+    const element = readingFlow.querySelector(selector);
+    return element ? String(Math.round(parseFloat(getComputedStyle(element).fontSize))) : "";
   }
 
   function syncSubtitleFontInputs(config){
     const next = config && typeof config === "object" ? config : {};
     if (subtitleTopFontInput) {
       subtitleTopFontInput.value = next.top ? String(next.top) : "";
-      subtitleTopFontInput.placeholder = subtitleComputedFontPx(translationEl) || "自动";
     }
     if (subtitleBottomFontInput) {
       subtitleBottomFontInput.value = next.bottom ? String(next.bottom) : "";
-      subtitleBottomFontInput.placeholder = subtitleComputedFontPx(textEl) || "自动";
     }
   }
 
@@ -3289,6 +3462,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     const next = config && typeof config === "object" ? config : {};
     const top = normalizeSubtitleFontPx(next.top, 18, 72);
     const bottom = normalizeSubtitleFontPx(next.bottom, 12, 56);
+    const anchors = captureSubtitleReadingAnchor();
     const rootStyle = document.documentElement.style;
     if (top) rootStyle.setProperty("--subtitle-top-font-size", `${top}px`);
     else rootStyle.removeProperty("--subtitle-top-font-size");
@@ -3299,6 +3473,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       writeSubtitleFontConfig(normalized);
     }
     syncSubtitleFontInputs(normalized);
+    restoreSubtitleReadingAnchor(anchors);
+    pinScrollToBottom();
     if (!(options && options.silent)) {
       traceSubtitle("subtitle_font_config_set", {
         top: top || "auto",
@@ -3338,171 +3514,240 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     syncAsrControls();
   }
 
-  function laneForContainer(container){
-    if (container === textEl) return "zh";
-    if (container === translationEl) return "en";
-    return "unknown";
+  function saveSubtitleViewSetting(key, value){
+    try { localStorage.setItem(key, String(value)); } catch (err) {}
   }
 
-  function containerForLane(lane){
-    if (lane === "zh") return textEl;
-    if (lane === "en") return translationEl;
-    return null;
+  function restoreReadingMode(){
+    const key = "voxbridge_reading_" + translationDirection;
+    let mode = "paired";
+    try {
+      const saved = localStorage.getItem(key);
+      if (readingButtons.some(button => button.dataset.mode === saved)) mode = saved;
+      else if (saved) localStorage.removeItem(key);
+    } catch (err) {}
+    selectReadingMode(mode);
   }
 
-  function buttonForLane(lane){
-    if (lane === "zh") return jumpLatestZh;
-    if (lane === "en") return jumpLatestEn;
-    return null;
-  }
-
-  function isNearSubtitleBottom(container){
-    if (!container) return true;
-    const remaining = Math.max(
-      0,
-      Number(container.scrollHeight || 0) - Number(container.clientHeight || 0) - Number(container.scrollTop || 0)
-    );
-    return remaining <= SUBTITLE_SCROLL_BOTTOM_EPSILON_PX;
-  }
-
-  function updateJumpLatestButtons(){
-    for (const lane of ["en", "zh"]) {
-      const button = buttonForLane(lane);
-      const container = containerForLane(lane);
-      const state = scrollFollowState[lane];
-      if (!button || !container || !state) continue;
-      const hasOverflow = Number(container.scrollHeight || 0) > (Number(container.clientHeight || 0) + SUBTITLE_SCROLL_BOTTOM_EPSILON_PX);
-      const visible = !state.follow && hasOverflow;
-      button.hidden = !visible;
-      button.classList.toggle("is-visible", visible);
-      button.setAttribute("aria-hidden", visible ? "false" : "true");
-      button.disabled = !visible;
-      button.title = lane === "en" ? "滚动到最新英文字幕" : "滚动到最新中文字幕";
+  function selectReadingMode(mode, peek = false){
+    const anchors = scrollFollowState.follow ? [] : captureSubtitleReadingAnchor();
+    cancelSubtitleScroll();
+    readingMode = mode;
+    comparing = peek;
+    const view = peek ? "paired" : mode;
+    subtitleStage.dataset.view = view;
+    for (const button of readingButtons) {
+      const selected = button.dataset.mode === view;
+      button.setAttribute("aria-pressed", String(selected));
+      if (selected) readingFlow.setAttribute("aria-label", button.textContent.trim());
     }
+    compareHold.hidden = mode === "paired";
+    compareHold.setAttribute("aria-pressed", String(peek));
+    renderSubtitles();
+    cancelSubtitleScroll();
+    restoreSubtitleReadingAnchor(anchors);
+    if (scrollFollowState.follow) writeSubtitleScrollTop(subtitleFollowTarget());
+    updateJumpLatestButton();
   }
 
-  function pauseSubtitleAutoFollow(lane, options = {}){
-    const state = scrollFollowState[lane];
-    if (!state || !state.follow) return false;
-    state.follow = false;
-    traceSubtitle("scroll_follow_paused", {
-      lane,
-      reason: String(options.reason || "user_scroll"),
-      scrollTop: Math.round(Number(options.scrollTop || 0)),
+  function bindReadingModes(){
+    try { localStorage.removeItem("voxbridge_subtitle_translation_share"); } catch (err) {}
+    restoreReadingMode();
+    for (const button of readingButtons) {
+      button.addEventListener("click", () => {
+        if (readingMode !== button.dataset.mode || comparing) selectReadingMode(button.dataset.mode);
+        saveSubtitleViewSetting("voxbridge_reading_" + translationDirection, readingMode);
+      });
+    }
+    const reveal = () => {
+      if (!comparing && !compareHold.hidden) selectReadingMode(readingMode, true);
+    };
+    const release = () => {
+      if (comparing) selectReadingMode(readingMode);
+    };
+    compareHold.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || !event.isPrimary) return;
+      compareHold.setPointerCapture(event.pointerId);
+      reveal();
     });
-    updateJumpLatestButtons();
-    return true;
-  }
-
-  function resumeSubtitleAutoFollow(lane, options = {}){
-    const state = scrollFollowState[lane];
-    if (!state) return false;
-    const wasFollowing = !!state.follow;
-    state.follow = true;
-    if (!wasFollowing) {
-      traceSubtitle("scroll_follow_resumed", {
-        lane,
-        reason: String(options.reason || "bottom_reached"),
-      });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture", "blur"]) {
+      compareHold.addEventListener(type, release);
     }
-    updateJumpLatestButtons();
-    if (options.pin !== false) {
-      pinScrollToBottom(containerForLane(lane), { force: true });
-    }
-    return !wasFollowing;
-  }
-
-  function bindSubtitleScrollTracking(container){
-    if (!container || container.dataset.scrollBound === "1") return;
-    const lane = laneForContainer(container);
-    if (lane === "unknown") return;
-    container.dataset.scrollBound = "1";
-    container.addEventListener("scroll", () => {
-      const state = scrollFollowState[lane];
-      if (!state || state.autoScrolling) return;
-      if (isNearSubtitleBottom(container)) {
-        resumeSubtitleAutoFollow(lane, { reason: "user_bottom", pin: false });
-        return;
+    compareHold.addEventListener("keydown", event => {
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) reveal();
       }
-      pauseSubtitleAutoFollow(lane, {
-        reason: "user_scroll",
-        scrollTop: Number(container.scrollTop || 0),
-      });
-    }, { passive: true });
+    });
+    compareHold.addEventListener("keyup", release);
+    compareHold.addEventListener("contextmenu", event => event.preventDefault());
+    window.addEventListener("blur", release);
+    document.addEventListener("visibilitychange", release);
+  }
+
+  function subtitleFollowTarget(){
+    return Math.max(0, readingFlow.scrollHeight - readingFlow.clientHeight);
+  }
+
+  function isNearSubtitleBottom(){
+    return subtitleFollowTarget() - readingFlow.scrollTop <= SUBTITLE_SCROLL_BOTTOM_EPSILON_PX;
+  }
+
+  function writeSubtitleScrollTop(top){
+    readingFlow.scrollTop = top;
+    scrollFollowState.programmaticTop = readingFlow.scrollTop;
+    subtitleStage.classList.toggle("has-earlier", scrollFollowState.follow && readingFlow.scrollTop > 1);
+  }
+
+  function cancelSubtitleScroll(){
+    if (scrollJob) cancelAnimationFrame(scrollJob.handle);
+    scrollJob = null;
+    scrollFollowState.autoScrolling = false;
+  }
+
+  function captureSubtitleReadingAnchor(){
+    const viewport = readingFlow.getBoundingClientRect();
+    const anchors = [];
+    for (const node of readingFlow.children) {
+      const rect = node.getBoundingClientRect();
+      if (rect.top >= viewport.bottom) break;
+      if (rect.bottom > viewport.top && !(scrollFollowState.follow && node.dataset.sid === "__tail__")) {
+        anchors.push({ node, offset: rect.top - viewport.top });
+      }
+    }
+    return anchors;
+  }
+
+  function restoreSubtitleReadingAnchor(anchors){
+    // A tall paragraph needs the space normally reserved below the reading line.
+    const last = readingFlow.lastElementChild;
+    const space = readingFlow.clientHeight - (last?.offsetHeight || 0) - 12;
+    const floor = compareHold.hidden ? 12 : 56;
+    readingFlow.style.setProperty("--room-left", Math.max(floor, space) + "px");
+    const anchor = anchors.find(item => item.node.parentElement === readingFlow);
+    if (anchor) {
+      const rect = anchor.node.getBoundingClientRect();
+      const offset = rect.top - readingFlow.getBoundingClientRect().top;
+      const correction = offset - Math.max(anchor.offset, 1 - rect.height) + scrollRemainder;
+      const desired = readingFlow.scrollTop + correction;
+      if (Math.abs(correction) > 0.75) writeSubtitleScrollTop(desired);
+      const remainder = desired - readingFlow.scrollTop;
+      scrollRemainder = Math.abs(remainder) < 1 ? remainder : 0;
+    } else scrollRemainder = 0;
+    scrollFollowState.programmaticTop = readingFlow.scrollTop;
+    if (!scrollFollowState.follow) {
+      historyAnchors = captureSubtitleReadingAnchor();
+      updateJumpLatestButton();
+    }
+  }
+
+  function updateJumpLatestButton(){
+    const visible = !subtitleFollowLocked && !scrollFollowState.follow && !isNearSubtitleBottom();
+    jumpReading.hidden = !visible;
+    jumpReading.classList.toggle("is-visible", visible);
+  }
+
+  function pauseSubtitleAutoFollow(){
+    if (subtitleFollowLocked) return;
+    subtitleStage.classList.remove("has-earlier");
+    cancelSubtitleScroll();
+    scrollRemainder = 0;
+    scrollFollowState.programmaticTop = null;
+    if (scrollFollowState.follow) traceSubtitle("scroll_follow_paused", {scrollTop: readingFlow.scrollTop});
+    scrollFollowState.follow = false;
+    historyAnchors = captureSubtitleReadingAnchor();
+    updateJumpLatestButton();
   }
 
   function resetSubtitleAutoFollow(){
-    scrollFollowState.zh.follow = true;
-    scrollFollowState.zh.autoScrolling = false;
-    scrollFollowState.en.follow = true;
-    scrollFollowState.en.autoScrolling = false;
-    updateJumpLatestButtons();
+    cancelSubtitleScroll();
+    scrollRemainder = 0;
+    historyAnchors = [];
+    scrollFollowState.follow = true;
+    scrollFollowState.programmaticTop = null;
+    updateJumpLatestButton();
   }
 
-  function pinScrollToBottom(container, options = {}){
-    if (!container) return;
-    const lane = laneForContainer(container);
-    const state = scrollFollowState[lane];
-    const force = !!(options && options.force);
-    if (state && !state.follow && !force) return;
-    if (state) state.autoScrolling = true;
-    container.scrollTop = container.scrollHeight;
-    if (typeof requestAnimationFrame !== "function") {
-      if (state) state.autoScrolling = false;
-      return;
-    }
-    const prevHandle = autoScrollRaf.get(container);
-    if (prevHandle) {
-      cancelAnimationFrame(prevHandle);
-    }
-    const handle = requestAnimationFrame(() => {
-      container.scrollTop = container.scrollHeight;
-      if (state) state.autoScrolling = false;
-      autoScrollRaf.delete(container);
+  function resumeSubtitleAutoFollow(reason){
+    if (!scrollFollowState.follow) traceSubtitle("scroll_follow_resumed", {reason});
+    resetSubtitleAutoFollow();
+    writeSubtitleScrollTop(subtitleFollowTarget());
+  }
+
+  function bindSubtitleScrollTracking(){
+    let viewportWidth = readingFlow.clientWidth;
+    let viewportHeight = readingFlow.clientHeight;
+    const setLock = locked => {
+      subtitleFollowLocked = locked;
+      subtitleStage.classList.toggle("follow-locked", locked);
+      subtitleFollowLock.setAttribute("aria-pressed", String(locked));
+      if (locked) resumeSubtitleAutoFollow("lock_latest");
+    };
+    try { setLock(localStorage.getItem(SUBTITLE_FOLLOW_LOCK_KEY) === "1"); } catch (err) {}
+    subtitleFollowLock.addEventListener("click", () => {
+      setLock(!subtitleFollowLocked);
+      saveSubtitleViewSetting(SUBTITLE_FOLLOW_LOCK_KEY, subtitleFollowLocked ? "1" : "0");
     });
-    autoScrollRaf.set(container, handle);
+    jumpReading.addEventListener("click", () => {
+      traceSubtitle("jump_latest_clicked", {});
+      resumeSubtitleAutoFollow("button_click");
+    });
+    readingFlow.addEventListener("wheel", event => {
+      if (event.deltaY < 0 && subtitleFollowTarget() > 0) pauseSubtitleAutoFollow();
+    }, {passive: true});
+    readingFlow.addEventListener("touchmove", () => {
+      if (!isNearSubtitleBottom()) pauseSubtitleAutoFollow();
+    }, {passive: true});
+    readingFlow.addEventListener("keydown", event => {
+      if (!["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) return;
+      if (subtitleFollowLocked) event.preventDefault();
+      else if (["ArrowUp", "PageUp", "Home"].includes(event.key) && readingFlow.scrollTop > 0) pauseSubtitleAutoFollow();
+    });
+    readingFlow.addEventListener("scroll", () => {
+      // WebKit can report a layout-induced scroll before ResizeObserver runs.
+      if (viewportWidth !== readingFlow.clientWidth || viewportHeight !== readingFlow.clientHeight) return;
+      const top = scrollFollowState.programmaticTop;
+      if (top !== null && Math.abs(readingFlow.scrollTop - top) < 1) return;
+      // Do not snap a trackpad's small first movement back to the live edge.
+      if (subtitleFollowLocked) writeSubtitleScrollTop(subtitleFollowTarget());
+      else if (!isNearSubtitleBottom()) pauseSubtitleAutoFollow();
+      else if (!scrollFollowState.follow) {
+        traceSubtitle("scroll_follow_resumed", {reason: "bottom_reached"});
+        resetSubtitleAutoFollow();
+      }
+    }, {passive: true});
+    new ResizeObserver(() => {
+      viewportWidth = readingFlow.clientWidth;
+      viewportHeight = readingFlow.clientHeight;
+      cancelSubtitleScroll();
+      restoreSubtitleReadingAnchor(historyAnchors);
+      if (scrollFollowState.follow) writeSubtitleScrollTop(subtitleFollowTarget());
+    }).observe(subtitleStage);
   }
 
-  function setRawAsrText(text, options = {}){
-    if (options && options.resetCurrent) {
-      rawAsrLastSnapshot = "";
-      if (rawTextEl) {
-        rawTextEl.textContent = rawAsrText;
-        pinScrollToBottom(rawTextEl);
+  function pinScrollToBottom(){
+    if (!scrollFollowState.follow || scrollJob || !readingFlow.clientHeight) return;
+    const job = {handle: 0, lastAt: null};
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const tick = now => {
+      const current = readingFlow.scrollTop;
+      const target = subtitleFollowTarget();
+      const distance = target - current;
+      if (reducedMotion || distance <= 1) {
+        writeSubtitleScrollTop(target);
+        cancelSubtitleScroll();
+        return;
       }
-      return;
-    }
-
-    const next = String(text || "").trim();
-    if (!next) return;
-    const prev = String(rawAsrLastSnapshot || "");
-
-    if (!rawAsrText) {
-      rawAsrText = next;
-    } else if (!prev) {
-      rawAsrText = `${rawAsrText}\n${next}`;
-    } else if (next.startsWith(prev)) {
-      if (rawAsrText.endsWith(prev)) {
-        rawAsrText = rawAsrText.slice(0, rawAsrText.length - prev.length) + next;
-      } else {
-        rawAsrText = `${rawAsrText}\n${next}`;
-      }
-    } else if (prev.startsWith(next)) {
-      // Ignore temporary shrink rewrite from unstable partials.
-      if (rawTextEl) {
-        rawTextEl.textContent = rawAsrText;
-        pinScrollToBottom(rawTextEl);
-      }
-      return;
-    } else {
-      rawAsrText = `${rawAsrText}\n${next}`;
-    }
-
-    rawAsrLastSnapshot = next;
-    if (rawTextEl) {
-      rawTextEl.textContent = rawAsrText;
-      pinScrollToBottom(rawTextEl);
-    }
+      const elapsed = job.lastAt === null ? 16 : Math.min(32, Math.max(1, now - job.lastAt));
+      job.lastAt = now;
+      const eased = distance * (1 - Math.exp(-elapsed / SUBTITLE_SCROLL_EASE_MS));
+      const limit = Math.max(4, readingFlow.clientHeight * elapsed / SUBTITLE_SCROLL_VIEWPORT_MS);
+      writeSubtitleScrollTop(eased < 1 ? target : current + Math.min(eased, limit));
+      job.handle = requestAnimationFrame(tick);
+    };
+    scrollFollowState.autoScrolling = true;
+    scrollJob = job;
+    job.handle = requestAnimationFrame(tick);
   }
 
   function setCurrentSegmentText(nextText){
@@ -3545,6 +3790,11 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     });
   }
 
+  function readReadingMetadata(value){
+    if (!value || typeof value !== "object" || !String(value.paragraph_id || "")) return null;
+    return { ...value };
+  }
+
   function upsertCommittedSentence(sentenceId, text, tsMs, options = {}){
     const zhText = String(text || "").trim();
     if (!zhText) return false;
@@ -3552,6 +3802,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     const sliceCommit = !!options.sliceCommit;
     const sid = String(sentenceId || "").trim();
     const now = Number(tsMs || Date.now());
+    const reading = readReadingMetadata(options.reading);
     if (sid) {
       const foundIndex = subtitleSentencePairs.findIndex((item) => item.sid === sid);
       const found = foundIndex >= 0 ? subtitleSentencePairs[foundIndex] : null;
@@ -3560,10 +3811,12 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
           traceSubtitle("sentence_skip_overwrite", { sid, nextLen: zhText.length });
           return false;
         }
+        const readingChanged = reading && JSON.stringify(reading) !== JSON.stringify(found.reading);
+        if (reading) found.reading = reading;
         if (found.zh === zhText) {
           if (sliceCommit && !found.sliceCommit) found.sliceCommit = true;
           traceSubtitle("sentence_noop", { sid, len: zhText.length, sliceCommit: !!sliceCommit });
-          return false;
+          return !!readingChanged;
         }
         const prevLen = String(found.zh || "").length;
         found.zh = zhText;
@@ -3579,6 +3832,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       en: "",
       ts: now,
       sliceCommit,
+      reading,
     });
     traceSubtitle("sentence_insert_local", {
       sid: sid || `local-${now}-${subtitleSentencePairs.length}`,
@@ -3589,7 +3843,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     return true;
   }
 
-  function updateCommittedSentenceTranslation(sentenceId, text){
+  function updateCommittedSentenceTranslation(sentenceId, text, reading = null){
     const sid = String(sentenceId || "").trim();
     const enText = String(text || "").trim();
     if (!sid) return;
@@ -3602,6 +3856,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       traceSubtitle("translation_skip_missing_sentence", { sid, len: enText.length });
       return;
     }
+    const nextReading = readReadingMetadata(reading);
+    if (nextReading) found.reading = nextReading;
     const cur = String(found.en || "").trim();
     if (cur === enText) {
       traceSubtitle("translation_noop", { sid, len: enText.length });
@@ -3619,24 +3875,82 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     traceSubtitle("translation_set_local", { sid, len: enText.length });
   }
 
-  function renderTranscript(){
-    const rows = buildSubtitleRows();
-    zhLineNodes = patchSubtitleContainer(
-      textEl,
-      rows,
-      (row) => row.zh,
-      zhLineNodes
-    );
+  function sourceDisplayText(row){
+    const formatted = row.reading?.source_text;
+    return typeof formatted === "string" && formatted.trim() ? formatted : row.zh;
   }
 
-  function renderTranslation(){
+  function targetDisplayText(row){
+    const formatted = row.reading?.translation_text;
+    return typeof formatted === "string" && formatted.trim() ? formatted : row.en;
+  }
+
+  function renderSubtitles(translationOnly = false){
     const rows = buildSubtitleRows();
-    enLineNodes = patchSubtitleContainer(
-      translationEl,
-      rows,
-      (row) => row.en || " ",
-      enLineNodes
-    );
+    const view = subtitleStage.dataset.view;
+    if (translationOnly && view === "source") return;
+    // Only the server defines paragraph boundaries, formatted text and inter-clause spacing.
+    const groups = new Map();
+    for (const row of rows) {
+      const key = String(row.reading?.paragraph_id || row.sid);
+      const source = view === "target" ? "" : sourceDisplayText(row).trim();
+      const target = view === "source" || !row.en ? "" : targetDisplayText(row).trim();
+      if (!source && !target) continue;
+      let group = groups.get(key);
+      if (!group) {
+        group = { source: "", target: "" };
+        groups.set(key, group);
+      }
+      if (source) group.source += (group.source ? row.reading?.source_separator || "" : "") + source;
+      if (target) group.target += (group.target ? row.reading?.translation_separator || "" : "") + target;
+    }
+    patchReadingFlow(groups);
+  }
+
+  function patchReadingFlow(groups){
+    const nodes = new Map([...readingFlow.children].map(node => [node.dataset.paragraphId, node]));
+    let anchors;
+    let latestTranslation = null;
+    // Evict before comparing positions so trimming one entry never moves all 99 survivors.
+    for (const [key, node] of nodes) {
+      if (!groups.has(key)) {
+        if (!anchors) anchors = captureSubtitleReadingAnchor();
+        node.remove();
+      }
+    }
+    let index = 0;
+    for (const [key, group] of groups) {
+      let node = nodes.get(key);
+      const ref = readingFlow.children[index++] || null;
+      if (node === ref && node.firstChild.textContent === group.target && node.lastChild.textContent === group.source) {
+        if (group.target) latestTranslation = node;
+        continue;
+      }
+      if (!anchors) anchors = captureSubtitleReadingAnchor();
+      if (!node) {
+        node = document.createElement("div");
+        node.className = "reading-pair";
+        node.dataset.paragraphId = key;
+        node.dataset.sid = key;
+        for (const role of ["target", "source"]) {
+          const line = document.createElement("div");
+          line.className = "pair-" + role;
+          node.appendChild(line);
+        }
+      }
+      if (node.firstChild.textContent !== group.target) node.firstChild.textContent = group.target;
+      if (node.lastChild.textContent !== group.source) node.lastChild.textContent = group.source;
+      if (node !== ref) readingFlow.insertBefore(node, ref);
+      if (group.target) latestTranslation = node;
+    }
+    if (!anchors) return;
+    const previous = readingFlow.querySelector(".latest-translation");
+    if (previous !== latestTranslation) {
+      previous?.classList.remove("latest-translation");
+      latestTranslation?.classList.add("latest-translation");
+    }
+    restoreSubtitleReadingAnchor(anchors);
+    pinScrollToBottom();
   }
 
   function buildSubtitleRows(){
@@ -3646,101 +3960,21 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       const zh = String(item.zh || "").trim();
       const en = String(item.en || "").trim();
       if (!zh && !en) continue;
-      committedRows.push({ sid, zh, en });
+      committedRows.push({ sid, zh, en, reading: item.reading });
     }
     const tail = String(currentTextTail || "").trim();
 
-    if (USE_COMMITTED_SENTENCE_EVENTS) {
-      const rows = committedRows.slice();
-      if (tail || (running && committedRows.length > 0)) {
-        rows.push({ sid: "__tail__", zh: tail, en: "" });
-      }
-      return rows;
-    }
-
     const rows = committedRows.slice();
     if (tail) {
-      rows.push({ sid: "__tail__", zh: tail, en: "" });
+      rows.push({ sid: "__tail__", zh: tail, en: "", reading: currentTailReading });
     }
     return rows;
   }
 
   function clearSubtitleDom(){
-    if (textEl) textEl.replaceChildren();
-    if (translationEl) translationEl.replaceChildren();
-  }
-
-  function subtitleChars(rows, pickText){
-    let total = 0;
-    for (const row of rows) {
-      const text = String((pickText(row) || "")).trim();
-      if (!text) continue;
-      total += text.length;
-    }
-    return total;
-  }
-
-  function patchSubtitleContainer(container, rows, pickText, prevNodes){
-    const keep = new Set(rows.map((row) => String(row.sid || "")));
-    let removed = 0;
-    const removedIds = [];
-    for (const [sid, node] of prevNodes.entries()) {
-      if (!keep.has(sid)) {
-        node.remove();
-        removed += 1;
-        if (removedIds.length < 8) removedIds.push(String(sid || ""));
-      }
-    }
-
-    const nextNodes = new Map();
-    const orderedNodes = [];
-    let created = 0;
-    let changedText = 0;
-    for (const row of rows) {
-      const sid = String(row.sid || "");
-      const text = String((pickText(row) || "")).trim() || " ";
-      let node = prevNodes.get(sid);
-      if (!node) {
-        node = document.createElement("div");
-        node.className = "subtitle-line line-enter";
-        node.addEventListener("animationend", () => {
-          node.classList.remove("line-enter");
-        }, { once: true });
-        created += 1;
-      }
-      if (node.textContent !== text) {
-        node.textContent = text;
-        changedText += 1;
-      }
-      node.dataset.sid = sid;
-      nextNodes.set(sid, node);
-      orderedNodes.push(node);
-    }
-
-    for (let i = 0; i < orderedNodes.length; i++) {
-      const node = orderedNodes[i];
-      const refNode = container.children[i] || null;
-      if (refNode !== node) {
-        container.insertBefore(node, refNode);
-      }
-    }
-    pinScrollToBottom(container);
-    const lane = container === textEl ? "zh" : (container === translationEl ? "en" : "unknown");
-    if (removed > 0 || created > 0 || changedText > 0) {
-      traceSubtitle("patch_container", {
-        lane,
-        rows: rows.length,
-        prevRows: prevNodes.size,
-        removed,
-        created,
-        changedText,
-        removedIds,
-        keepTail: !!currentTextTail,
-        follow: lane !== "unknown" ? !!scrollFollowState[lane].follow : true,
-      });
-    }
-    updateJumpLatestButtons();
-    return nextNodes;
+    cancelSubtitleScroll();
+    subtitleStage.classList.remove("has-earlier");
+    readingFlow.replaceChildren();
   }
 
   function clearPendingStartTimer(){
@@ -3837,8 +4071,6 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     if (!keepSubtitles) {
       subtitleSentencePairs = [];
       clearSubtitleDom();
-      zhLineNodes = new Map();
-      enLineNodes = new Map();
       clearCommittedTentativeTailNow();
       currentTranslationTail = "";
       setCurrentSegmentText("");
@@ -4165,7 +4397,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   function selectedAsrLanguage(){
     const explicitLanguage = selectedLanguage();
     if (explicitLanguage) return explicitLanguage;
-    return selectedTranslationDirection() === "en2zh" ? "English" : "Chinese";
+    return TRANSLATION_DIRECTIONS[selectedTranslationDirection()].source_language;
   }
 
   function buildAudioConstraints(){
@@ -4518,12 +4750,10 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         if (langEl) langEl.textContent = "-";
       }
       setCurrentSegmentText("");
-      setRawAsrText("", { resetCurrent: true });
       resetSubtitleAutoFollow();
       clearCommittedTentativeTailNow();
       currentTranslationTail = "";
-      renderTranscript();
-      renderTranslation();
+      renderSubtitles();
       return;
     }
     if (msg.type === "translation_direction") {
@@ -4544,12 +4774,13 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         msg.sentence_id,
         msg.text || "",
         msg.ts_ms || Date.now(),
-        { sliceCommit: !!msg.slice_commit }
+        { sliceCommit: !!msg.slice_commit, reading: msg.reading }
       );
-      if (!changed) return;
+      const hasTail = typeof msg.tentative_text === "string";
+      if (hasTail) updateCommittedTentativeTailFromBackend(msg.tentative_text, readBackendStability(msg), msg.tail_reading);
+      if (!changed && !hasTail) return;
       trimSubtitleHistory();
-      renderTranscript();
-      renderTranslation();
+      renderSubtitles();
       if (running) {
         setStatus("Listening / 识别中", "ok");
       }
@@ -4573,12 +4804,11 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         sid,
         nextText,
         msg.ts_ms || Date.now(),
-        { allowOverwrite, sliceCommit: !!msg.slice_commit }
+        { allowOverwrite, sliceCommit: !!msg.slice_commit, reading: msg.reading }
       );
       if (!changed) return;
       trimSubtitleHistory();
-      renderTranscript();
-      renderTranslation();
+      renderSubtitles();
       return;
     }
     if (msg.type === "sentence_translation") {
@@ -4588,8 +4818,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         sid: String(msg.sentence_id || ""),
         len: String(msg.translation || "").trim().length,
       });
-      updateCommittedSentenceTranslation(msg.sentence_id, msg.translation || "");
-      renderTranslation();
+      updateCommittedSentenceTranslation(msg.sentence_id, msg.translation || "", msg.reading);
+      renderSubtitles(true);
       return;
     }
     if (msg.type === "sentence_reset") {
@@ -4601,15 +4831,11 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       });
       subtitleSentencePairs = [];
       setCurrentSegmentText("");
-      setRawAsrText("", { resetCurrent: true });
       resetSubtitleAutoFollow();
       clearSubtitleDom();
-      zhLineNodes = new Map();
-      enLineNodes = new Map();
       clearCommittedTentativeTailNow();
       currentTranslationTail = "";
-      renderTranscript();
-      renderTranslation();
+      renderSubtitles();
       return;
     }
     if (msg.type === "partial") {
@@ -4617,7 +4843,6 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       lastPartialSeq = Number(msg.seq || lastPartialSeq || 0);
       if (langEl) langEl.textContent = msg.language || "-";
       const nextText = String(msg.text || "");
-      setRawAsrText(nextText);
       if (USE_COMMITTED_SENTENCE_EVENTS) {
         setCurrentSegmentText(nextText);
         const committedText = String(msg.committed_text || "").trim();
@@ -4638,10 +4863,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
           });
           lastPartialTraceSeq = lastPartialSeq;
         }
-        updateCommittedTentativeTailFromBackend(tentativeTail, stability);
+        updateCommittedTentativeTailFromBackend(tentativeTail, stability, msg.tail_reading);
         currentTranslationTail = "";
-        renderTranscript();
-        renderTranslation();
+        renderSubtitles();
         if (running) {
           setStatus(listeningStatus(selectedInputSource()), "ok");
           pump();
@@ -4654,7 +4878,6 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       lastPartialAt = Date.now();
       if (langEl) langEl.textContent = msg.language || "-";
       const finalText = msg.text || "";
-      setRawAsrText(finalText);
       const mode = "stop";
       traceSubtitle("ws_final", {
         mode,
@@ -4666,10 +4889,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       resetFinalWait();
 
       setCurrentSegmentText("");
-      updateCommittedTentativeTailFromBackend(String(msg.tentative_text || "").trim(), readBackendStability(msg));
+      updateCommittedTentativeTailFromBackend(String(msg.tentative_text || "").trim(), readBackendStability(msg), msg.tail_reading);
       currentTranslationTail = "";
-      renderTranscript();
-      renderTranslation();
+      renderSubtitles();
       awaitingFinal = false;
       lockUI(false);
       setControlBarHidden(false, "final");
@@ -4811,22 +5033,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     asrContextInput.addEventListener("change", persistAsrContextInput);
   }
 
-  bindSubtitleScrollTracking(textEl);
-  bindSubtitleScrollTracking(translationEl);
-
-  if (jumpLatestEn) {
-    jumpLatestEn.addEventListener("click", () => {
-      traceSubtitle("jump_latest_clicked", { lane: "en" });
-      resumeSubtitleAutoFollow("en", { reason: "button_click", pin: true });
-    });
-  }
-
-  if (jumpLatestZh) {
-    jumpLatestZh.addEventListener("click", () => {
-      traceSubtitle("jump_latest_clicked", { lane: "zh" });
-      resumeSubtitleAutoFollow("zh", { reason: "button_click", pin: true });
-    });
-  }
+  bindReadingModes();
+  bindSubtitleScrollTracking();
 
   if (controlReveal) {
     controlReveal.addEventListener("click", () => {
@@ -4865,12 +5073,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     setCurrentSegmentText("");
     resetSubtitleAutoFollow();
     clearSubtitleDom();
-    zhLineNodes = new Map();
-    enLineNodes = new Map();
     clearCommittedTentativeTailNow();
     currentTranslationTail = "";
-    renderTranscript();
-    renderTranslation();
+    renderSubtitles();
     if (langEl) langEl.textContent = "-";
     pending = new Float32Array(0);
     if (audioActivityGate) audioActivityGate.reset();
@@ -4981,15 +5186,11 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       subtitleSentencePairs = [];
       resetSubtitleAutoFollow();
       setCurrentSegmentText("");
-      setRawAsrText("", { resetCurrent: true });
       clearSubtitleDom();
-      zhLineNodes = new Map();
-      enLineNodes = new Map();
       clearCommittedTentativeTailNow();
       currentTranslationTail = "";
       resetFinalWait();
-      renderTranscript();
-      renderTranslation();
+      renderSubtitles();
       if (langEl) langEl.textContent = "-";
     };
 
@@ -5029,8 +5230,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         if (hasOwn("currentSegmentText")) setCurrentSegmentText(String(state.currentSegmentText || ""));
         if (hasOwn("currentTranslationTail")) currentTranslationTail = String(state.currentTranslationTail || "");
         if (state.render !== false) {
-          renderTranscript();
-          renderTranslation();
+          renderSubtitles();
         }
         return this.getState();
       },
@@ -5244,31 +5444,20 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         };
       },
       getState(){
-        const toRows = (container) => container ? Array.from(container.children).map((node) => String(node.textContent || "")) : [];
         return {
           running,
           controlsHidden: !!(appCard && appCard.classList.contains("controls-hidden")),
-          subtitleTopFontPx: subtitleComputedFontPx(translationEl),
-          subtitleBottomFontPx: subtitleComputedFontPx(textEl),
+          subtitleTopFontPx: subtitleComputedFontPx(".pair-target"),
+          subtitleBottomFontPx: subtitleComputedFontPx(".pair-source"),
           subtitleTraceEnabled,
           subtitleTraceCount: subtitleTraceEvents.length,
           currentTextTail: String(currentTextTail || ""),
           currentSegmentText: String(currentSegmentText || ""),
           historyCount: subtitleSentencePairs.length,
-          scrollFollowState: {
-            zh: { ...scrollFollowState.zh },
-            en: { ...scrollFollowState.en },
-          },
-          zhScrollTop: textEl ? Number(textEl.scrollTop || 0) : 0,
-          zhScrollHeight: textEl ? Number(textEl.scrollHeight || 0) : 0,
-          zhClientHeight: textEl ? Number(textEl.clientHeight || 0) : 0,
-          enScrollTop: translationEl ? Number(translationEl.scrollTop || 0) : 0,
-          enScrollHeight: translationEl ? Number(translationEl.scrollHeight || 0) : 0,
-          enClientHeight: translationEl ? Number(translationEl.clientHeight || 0) : 0,
-          jumpLatestZhVisible: !!(jumpLatestZh && !jumpLatestZh.hidden),
-          jumpLatestEnVisible: !!(jumpLatestEn && !jumpLatestEn.hidden),
-          zhRows: toRows(textEl),
-          enRows: toRows(translationEl),
+          readingMode, comparing,
+          scrollFollowState: {reading: {...scrollFollowState}},
+          readingScrollTop: readingFlow.scrollTop,
+          jumpReadingVisible: !jumpReading.hidden,
         };
       },
     };
@@ -5279,6 +5468,18 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
 </body>
 </html>
 """
+
+
+INDEX_HTML_TEMPLATE = INDEX_HTML_TEMPLATE.replace(
+    "__TRANSLATION_DIRECTION_OPTIONS__",
+    "\n".join(
+        f'<option value="{direction}">{html.escape(config["label"])}</option>'
+        for direction, config in TRANSLATION_DIRECTIONS.items()
+    ),
+).replace(
+    "__TRANSLATION_DIRECTIONS__",
+    json.dumps(TRANSLATION_DIRECTIONS, ensure_ascii=False),
+)
 
 
 LOGIN_HTML_TEMPLATE = r"""<!doctype html>
@@ -6519,17 +6720,19 @@ def _create_app(
             )
         )
 
-        def _normalize_translation_direction(raw: Any) -> str:
-            text = str(raw or "").strip().lower()
-            if text in {"en2zh", "en->zh", "english->chinese", "英文->中文"}:
-                return "en2zh"
-            return "zh2en"
+        ja_label = next(
+            (label for label in (translation_source_default, translation_target_default)
+             if _is_japanese_label(label)),
+            "Japanese",
+        )
+        direction_language_labels = {"Chinese": zh_label, "English": en_label, "Japanese": ja_label}
 
         def _resolve_direction_languages(direction: str) -> Tuple[str, str]:
-            normalized = _normalize_translation_direction(direction)
-            if normalized == "en2zh":
-                return en_label, zh_label
-            return zh_label, en_label
+            config = TRANSLATION_DIRECTIONS[normalize_translation_direction(direction)]
+            return (
+                direction_language_labels[config["source_language"]],
+                direction_language_labels[config["target_language"]],
+            )
 
         def _canonical_tts_language(language: str) -> str:
             if _is_chinese_label(language):
@@ -6538,7 +6741,7 @@ def _create_app(
                 return "English"
             return str(language or "")
 
-        initial_translation_direction = _normalize_translation_direction("zh2en")
+        initial_translation_direction = normalize_translation_direction("zh2en")
         initial_translation_source, initial_translation_target = _resolve_direction_languages(initial_translation_direction)
         translation_runtime = SimpleNamespace(
             task=None,
@@ -6598,11 +6801,12 @@ def _create_app(
                 trace_file_handle = None
         trace_seq = 0
         trace_t0 = time.monotonic()
+        backend_name = getattr(args, "backend", "vllm" if use_vllm_streaming else "transformers")
         logger.info(
             "ws open peer=%s active=%d backend=%s force_language=%s translation_direction=%s",
             peer,
             runtime.active_connections,
-            "vllm" if use_vllm_streaming else "transformers",
+            backend_name,
             session_force_language or "",
             translation_runtime.direction,
         )
@@ -7016,6 +7220,7 @@ def _create_app(
             local_state._voxbridge_segment_final_redecode_validated = False
             local_state._voxbridge_segment_final_redecode_applied = False
             local_state._voxbridge_endpoint_verified_text = ""
+            local_state._voxbridge_endpoint_verified_terminal = ""
             context = (
                 str(getattr(local_state, "_voxbridge_final_context", "") or "")
                 if legacy_context_redecode
@@ -7045,24 +7250,58 @@ def _create_app(
             saved_max_tokens = None
             sampling_params = getattr(asr, "sampling_params", None)
             override_max_tokens = int(max(1, int(getattr(args, "final_redecode_max_new_tokens", 512))))
+            force_language = getattr(local_state, "force_language", None) or session_force_language
+            cache_key = None
+            if (
+                reason == "vad_silence"
+                and not legacy_context_redecode
+                and getattr(sampling_params, "temperature", None) == 0
+            ):
+                # Reuse the model hypothesis, not the verdict: streaming text and
+                # endpoint policy can change between two cuts of the same audio.
+                cache_key = (
+                    hashlib.sha256(np.ascontiguousarray(segment_wav)).digest(),
+                    context_sha256,
+                    force_language,
+                    max(int(getattr(sampling_params, "max_tokens", 0) or 0), override_max_tokens),
+                )
             redecode_started_at = time.monotonic()
             try:
-                if sampling_params is not None and hasattr(sampling_params, "max_tokens"):
-                    try:
-                        saved_max_tokens = int(getattr(sampling_params, "max_tokens"))
-                    except Exception:
-                        saved_max_tokens = None
-                    if saved_max_tokens is None or saved_max_tokens < override_max_tokens:
-                        setattr(sampling_params, "max_tokens", override_max_tokens)
+                cached = getattr(local_state, "_voxbridge_endpoint_hypothesis", None)
+                if cache_key is not None and cached is not None and cached[0] == cache_key:
+                    _, corrected_text, corrected_language, original_latency_ms = cached
+                    _trace_event(
+                        "segment_final_redecode_reused",
+                        cut_reason=reason,
+                        segment_id=int(segment_runtime.id),
+                        audio_samples=int(segment_wav.size),
+                        original_latency_ms=original_latency_ms,
+                    )
+                else:
+                    if sampling_params is not None and hasattr(sampling_params, "max_tokens"):
+                        try:
+                            saved_max_tokens = int(getattr(sampling_params, "max_tokens"))
+                        except Exception:
+                            saved_max_tokens = None
+                        if saved_max_tokens is None or saved_max_tokens < override_max_tokens:
+                            setattr(sampling_params, "max_tokens", override_max_tokens)
 
-                segment_out = await _await_thread_completion_on_cancel(
-                    lambda: asr.transcribe(
-                        audio=[(segment_wav.copy(), SAMPLE_RATE)],
-                        context=context,
-                        language=(getattr(local_state, "force_language", None) or session_force_language),
-                    )[0]
-                )
-                corrected_text = str(getattr(segment_out, "text", "") or "").strip()
+                    segment_out = await _await_thread_completion_on_cancel(
+                        lambda: asr.transcribe(
+                            audio=[(segment_wav.copy(), SAMPLE_RATE)],
+                            context=context,
+                            language=force_language,
+                        )[0]
+                    )
+                    corrected_text = str(getattr(segment_out, "text", "") or "").strip()
+                    corrected_language = str(getattr(segment_out, "language", "") or "")
+                    if cache_key is not None and corrected_text:
+                        local_state._voxbridge_endpoint_hypothesis = (
+                            cache_key,
+                            corrected_text,
+                            corrected_language,
+                            round((time.monotonic() - redecode_started_at) * 1000),
+                        )
                 if not corrected_text:
                     _trace_event(
                         f"{event_prefix}_skipped",
@@ -7095,6 +7334,9 @@ def _create_app(
                 ):
                     local_state._voxbridge_segment_final_redecode_validated = True
                     local_state._voxbridge_endpoint_verified_text = previous_text
+                    canonical_sentences, canonical_tail = _split_sentences_and_tail(corrected_text)
+                    if canonical_sentences and not canonical_tail:
+                        local_state._voxbridge_endpoint_verified_terminal = canonical_sentences[-1]
                     _trace_event(
                         (
                             f"{event_prefix}_done"
@@ -7162,7 +7404,7 @@ def _create_app(
                     return False
 
                 local_state.language = (
-                    getattr(segment_out, "language", "")
+                    corrected_language
                     or getattr(local_state, "language", "")
                     or ""
                 )
@@ -7401,7 +7643,7 @@ def _create_app(
         _trace_event(
             "ws_open",
             active_connections=int(runtime.active_connections),
-            backend="vllm" if use_vllm_streaming else "transformers",
+            backend=backend_name,
             force_language=session_force_language or "",
             audio_queue_size=int(audio_queue_size),
             translation_direction=str(translation_runtime.direction or ""),
@@ -7940,7 +8182,7 @@ def _create_app(
             clear_pending: bool,
             emit: bool,
         ) -> str:
-            requested = _normalize_translation_direction(direction_raw)
+            requested = normalize_translation_direction(direction_raw)
             source_language, target_language = _resolve_direction_languages(requested)
             changed = (
                 requested != str(getattr(translation_runtime, "direction", "") or "")
@@ -7993,6 +8235,42 @@ def _create_app(
             sid = f"{subtitle_state.stream_uid}-{subtitle_state.next_sentence_id}"
             subtitle_state.next_sentence_id += 1
             return sid
+
+        def _refresh_item_reading(
+            item: Dict[str, Any],
+            *,
+            previous: Optional[Dict[str, Any]] = None,
+            language: str = "",
+        ) -> Dict[str, Any]:
+            old = item.get("reading") or {}
+            source_language = str(language or translation_runtime.source_language)
+            placement = reading_placement(
+                sentence_id=str(item["id"]),
+                previous=(previous or {}).get("reading"),
+                sentence_end=_reading_sentence_end(str(item.get("zh", ""))),
+                source_separator=_reading_separator(source_language),
+                translation_separator=_reading_separator(translation_runtime.target_language),
+            )
+            # Revisions update text, not the placement of already published units.
+            if old.get("paragraph_id"):
+                placement["paragraph_id"] = old["paragraph_id"]
+                placement["source_separator"] = old["source_separator"]
+            placement["source_text"] = _reading_text(str(item.get("zh", "")))
+            placement["translation_text"] = _reading_text(str(item.get("en", "")))
+            item["reading"] = placement
+            return dict(placement)
+
+        def _tail_reading(text: str, language: str = "") -> Dict[str, Any]:
+            previous = subtitle_state.sentence_items[-1] if subtitle_state.sentence_items else {}
+            placement = reading_placement(
+                sentence_id=f"{subtitle_state.stream_uid}-{subtitle_state.next_sentence_id}",
+                previous=previous.get("reading"),
+                sentence_end=False,
+                source_separator=_reading_separator(language or translation_runtime.source_language),
+                translation_separator=_reading_separator(translation_runtime.target_language),
+            )
+            placement["source_text"] = _reading_text(text)
+            return placement
 
         def _committed_translation_text() -> str:
             recent_items = subtitle_state.sentence_items[-subtitle_snapshot_history_size:]
@@ -8290,6 +8568,7 @@ def _create_app(
                 return ""
 
             current_item["en"] = translated
+            translated_reading = _refresh_item_reading(current_item, language=language)
             _trace_text_pool(
                 "pool_translation_done",
                 phase="solidified",
@@ -8310,6 +8589,7 @@ def _create_app(
                     "translation": translated,
                     "seq": int(seq_hint or 0),
                     "is_stable": True,
+                    "reading": translated_reading,
                 }
             )
             await _mark_tts_translation_ready(
@@ -9209,6 +9489,54 @@ def _create_app(
                     tentative_after_chars=len(str(tentative_after or "").strip()),
                 )
 
+        async def _maybe_commit_verified_pause_carry(local_state: Any, quiet_ms: float) -> None:
+            carry = getattr(local_state, "_voxbridge_verified_pause_carry", None)
+            if carry is None:
+                return
+            if (
+                quiet_ms <= 0
+                or state is not local_state
+                or finish_requested
+                or stop_consumer.is_set()
+                or tts_runtime.enabled
+                or subtitle_state.pending_prefix_text != carry.continuation
+                or subtitle_state.pending_prefix_terminal_text != carry.terminal
+            ):
+                local_state._voxbridge_verified_pause_carry = None
+                return
+
+            carry.silence_ms += quiet_ms
+            if carry.silence_ms < vad_force_silence_ms + float(args.chunk_size_sec) * 1000.0:
+                return
+            local_state._voxbridge_verified_pause_carry = None
+            before = len(subtitle_state.committed_sentences)
+            subtitle_state.pending_prefix_text = carry.terminal
+            try:
+                await _update_sentence_commits(
+                    "",
+                    carry.language,
+                    int(seq),
+                    holdback_newest=False,
+                    commit_all_completed=True,
+                    allow_early_translation_promotion=False,
+                )
+            finally:
+                if subtitle_state.pending_prefix_text == carry.terminal:
+                    subtitle_state.pending_prefix_text = carry.continuation
+            if len(subtitle_state.committed_sentences) > before:
+                # This was the previous segment's text, not an offset into the
+                # new decoder's text once actual speech resumes.
+                subtitle_state.commit_base = len(subtitle_state.committed_sentences)
+                subtitle_state.prev_completed_sentences = []
+                _reset_completed_candidate_cursor()
+                _trace_event(
+                    "verified_pause_carry_commit",
+                    seq=int(seq),
+                    segment_id=int(segment_runtime.id),
+                    silence_ms=round(carry.silence_ms),
+                    text_hash8=_hash8(carry.terminal),
+                )
+
         async def _flush_pending_decode_tail(local_state: Any, *, reason: str) -> int:
             tail, tail_samples = decode_pre_roll.prepend_to(
                 np.empty((0,), dtype=np.float32)
@@ -9619,6 +9947,7 @@ def _create_app(
                 overlap_audio = np.asarray(local_audio_accum[-take:], dtype=np.float32).copy()
 
             context_elapsed_sec = float(source_timeline_samples) / float(SAMPLE_RATE)
+            endpoint_silence_ms = float(backend_vad.silence_ms)
             new_state = await asyncio.to_thread(
                 _new_vllm_state,
                 session_force_language,
@@ -9633,6 +9962,25 @@ def _create_app(
             )
             if int(overlap_audio.size) > 0:
                 new_state.audio_accum = overlap_audio
+            if (
+                reason == "vad_silence"
+                and not tts_runtime.enabled
+                and pending_prefix_terminal_text
+                and pending_prefix != pending_prefix_terminal_text
+                and pending_prefix_terminal_text
+                == getattr(local_state, "_voxbridge_endpoint_verified_terminal", "")
+                and final_text == getattr(local_state, "_voxbridge_endpoint_verified_text", "")
+                and final_text.endswith(pending_prefix_terminal_text)
+                and not _streaming_context_run(pending_prefix_terminal_text)
+            ):
+                # The terminal spelling is independently confirmed. Keep
+                # waiting for continuation until this pause is demonstrably long.
+                new_state._voxbridge_verified_pause_carry = SimpleNamespace(
+                    continuation=pending_prefix,
+                    terminal=pending_prefix_terminal_text,
+                    language=final_language,
+                    silence_ms=endpoint_silence_ms,
+                )
 
             async with state_lock:
                 if state is local_state:
@@ -9687,6 +10035,7 @@ def _create_app(
                 pending_prefix_terminal_chars=len(
                     str(getattr(subtitle_state, "pending_prefix_terminal_text", "") or "").strip()
                 ),
+                verified_pause_carry=bool(getattr(new_state, "_voxbridge_verified_pause_carry", None)),
                 punct_cut_carry_chars=len(punct_cut_carry_text),
                 punct_cut_split_end=int(punct_cut_resolved_end),
             )
@@ -10721,6 +11070,7 @@ def _create_app(
                 sentence_item["zh"] = upgraded
                 revision = int(sentence_item.get("revision", 1) or 1) + 1
                 sentence_item["revision"] = int(revision)
+                updated_reading = _refresh_item_reading(sentence_item, language=language)
                 await _register_tts_source(sentence_id, revision)
                 _record_completed_candidate(i, upgraded, sentence_id)
                 preserved_translation = str(sentence_item.get("en", "") or "")
@@ -10797,6 +11147,7 @@ def _create_app(
                     "seq": int(seq_hint or 0),
                     "ts_ms": int(time.time() * 1000),
                     "slice_commit": bool(slice_commit),
+                    "reading": updated_reading,
                 }
                 _attach_stability(
                     event,
@@ -10967,6 +11318,11 @@ def _create_app(
                         "seq": int(seq_hint or 0),
                     }
                 )
+                committed_reading = _refresh_item_reading(
+                    subtitle_state.sentence_items[-1],
+                    previous=(subtitle_state.sentence_items[-2] if len(subtitle_state.sentence_items) > 1 else None),
+                    language=language,
+                )
                 await _register_tts_source(sentence_id, revision)
                 if commit_rollback_safe:
                     await _confirm_tts_source(
@@ -11019,6 +11375,8 @@ def _create_app(
                     "ts_ms": int(commit_ts_ms),
                     "slice_commit": bool(slice_commit),
                     "boundary_kind": str(boundary_kind),
+                    "reading": committed_reading,
+                    "tentative_text": following_text,
                 }
                 _attach_stability(
                     event,
@@ -11162,6 +11520,11 @@ def _create_app(
 
         async def _send_json(payload: Dict[str, Any]) -> None:
             payload.setdefault("asr_engine", engine_binding.id)
+            if payload.get("type") in {"partial", "final", "sentence_committed"}:
+                payload["tail_reading"] = _tail_reading(
+                    str(payload.get("tentative_text", "")),
+                    str(payload.get("language", "")),
+                )
             if subtitle_trace_log:
                 p = payload if isinstance(payload, dict) else {}
                 msg_type = str(p.get("type", "")).strip()
@@ -11180,6 +11543,7 @@ def _create_app(
                             is_stable=bool(p.get("is_stable", False)),
                             stability_phase=str((p.get("stability") or {}).get("phase", "") if isinstance(p.get("stability"), dict) else ""),
                             stability_reason=str((p.get("stability") or {}).get("reason", "") if isinstance(p.get("stability"), dict) else ""),
+                            tail_paragraph_id=str((p.get("tail_reading") or {}).get("paragraph_id", "")),
                         )
                     elif msg_type in {
                         "started",
@@ -11201,6 +11565,8 @@ def _create_app(
                             message=str(p.get("message", "") or ""),
                             is_stable=bool(p.get("is_stable", False)),
                             stability_phase=str((p.get("stability") or {}).get("phase", "") if isinstance(p.get("stability"), dict) else ""),
+                            paragraph_id=str((p.get("reading") or {}).get("paragraph_id", "")),
+                            sentence_end=(p.get("reading") or {}).get("sentence_end"),
                         )
             async with send_lock:
                 await websocket.send_json(payload)
@@ -11448,6 +11814,7 @@ def _create_app(
             local_state: Any,
         ) -> None:
             duration_ms = max(1.0, float(span.duration_ms))
+            await _maybe_commit_verified_pause_carry(local_state, duration_ms)
             backend_vad.segment_elapsed_ms = float(backend_vad.segment_elapsed_ms) + duration_ms
             backend_vad.speech_confirm_ms = max(
                 0.0,
@@ -11595,6 +11962,11 @@ def _create_app(
                     continue
                 wav = _coalesce_audio_frames(gen, wav)
                 total_consumed_samples += int(wav.size)
+                if getattr(local_state, "_voxbridge_verified_pause_carry", None) is not None:
+                    await _maybe_commit_verified_pause_carry(
+                        local_state,
+                        0.0 if np.any(wav) else wav.size * 1000.0 / SAMPLE_RATE,
+                    )
                 vad_signal = _update_backend_vad(wav)
                 pending_text_snapshot = str(last_text_snapshot or "").strip()
                 language_hint = str(getattr(local_state, "language", "") or "")
@@ -12494,17 +12866,20 @@ def _create_app(
                         requested_force_language = session_force_language
                         if "language" in payload:
                             requested_force_language = _normalize_force_language(payload.get("language"))
-                        requested_translation_direction = _normalize_translation_direction(
+                        requested_translation_direction = normalize_translation_direction(
                             payload.get("translation_direction", translation_runtime.direction)
                         )
                         # Explicit direction is authoritative. Legacy language-only clients
                         # retain their choice and receive a matching translation direction.
                         if "translation_direction" in payload or "language" not in payload:
                             requested_force_language = (
-                                "English" if requested_translation_direction == "en2zh" else "Chinese"
+                                TRANSLATION_DIRECTIONS[requested_translation_direction]["source_language"]
                             )
                         elif requested_force_language == "English":
                             requested_translation_direction = "en2zh"
+                        elif _is_japanese_label(requested_force_language):
+                            requested_force_language = "Japanese"
+                            requested_translation_direction = "ja2zh"
                         requested_tts_enabled = bool(payload.get("tts_enabled", False))
                         requested_tts_client_id = str(payload.get("tts_client_id", "") or "")
                         requested_context_terms: Optional[Tuple[str, ...]] = None
@@ -12745,7 +13120,7 @@ def _create_app(
                         continue
 
                     if msg_type == "set_translation_direction":
-                        requested_direction = _normalize_translation_direction(payload.get("translation_direction"))
+                        requested_direction = normalize_translation_direction(payload.get("translation_direction"))
                         if (engine_binding.id == "zipformer-xl" and capture_started and not finished
                                 and requested_direction != translation_runtime.direction):
                             await _send_json({"type": "error", "message":
@@ -13014,7 +13389,9 @@ def _qwen_submission_mode_arg(value: str) -> str:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="VoxBridge Streaming Web Demo (HTTPS + WebSocket)")
     p.add_argument("--asr-model-path", default="Qwen/Qwen3-ASR-0.6B", help="Model name or local path")
-    p.add_argument("--backend", default="vllm", choices=["transformers", "vllm"], help="Inference backend")
+    p.add_argument("--backend", default="vllm", choices=["transformers", "vllm", "gufo"], help="Inference backend")
+    p.add_argument("--gufo-worker", default="~/.local/libexec/gufo-draft",
+                   help="Local Gufo HIP worker executable for --backend gufo")
     p.add_argument("--zipformer-model-dir", default="", help="Legacy ignored option; Zipformer is disabled")
     p.add_argument("--zipformer-num-threads", type=int, default=2, help="Legacy ignored option; Zipformer is disabled")
     p.add_argument("--host", default="0.0.0.0", help="Bind host")
@@ -13053,7 +13430,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--force-language",
         default=None,
-        help="Force language for decoding (e.g. Chinese or English). Empty means auto",
+        help="Force language for decoding (e.g. Chinese, English, or Japanese). Empty means auto",
     )
     p.add_argument(
         "--asr-context-schedule",
@@ -13116,7 +13493,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--translation-max-new-tokens",
         type=int,
-        default=128,
+        default=256,
         help="Translation max generation tokens",
     )
     p.add_argument(
@@ -13603,9 +13980,6 @@ def _uvicorn_run_options(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main() -> None:
-    from qwen_asr import Qwen3ASRModel
-    import torch
-
     global _INSTANCE_LOCK_HANDLE
     args = parse_args()
     try:
@@ -13627,18 +14001,26 @@ def main() -> None:
         logger.error("startup guard failed: %s", exc)
         raise SystemExit(2) from exc
 
+    gufo_worker = None
     try:
-        if args.backend == "vllm":
+        if args.backend == "gufo":
+            from voxbridge.asr.gufo_guarded import load_gufo
+            asr = load_gufo(args)
+            gufo_worker = asr.worker
+            logger.info("ASR backend=gufo mode=guarded model=%s HIP=%s worker_pid=%d",
+                        args.asr_model_path, gufo_worker.device, gufo_worker.proc.pid)
+        elif args.backend == "vllm":
+            from qwen_asr import Qwen3ASRModel
             stale = _cleanup_orphan_enginecore_processes()
             if stale:
                 logger.warning("cleaned orphan EngineCore processes before startup: %s", stale)
-
-        if args.backend == "vllm":
             asr = Qwen3ASRModel.LLM(
                 model=args.asr_model_path,
                 **_vllm_model_kwargs(args),
             )
         else:
+            import torch
+            from qwen_asr import Qwen3ASRModel
             asr = Qwen3ASRModel.from_pretrained(
                 args.asr_model_path,
                 device_map="cpu",
@@ -13700,8 +14082,12 @@ def main() -> None:
 
         uvicorn.run(app, **_uvicorn_run_options(args))
     finally:
-        _release_instance_lock(_INSTANCE_LOCK_HANDLE)
-        _INSTANCE_LOCK_HANDLE = None
+        try:
+            if gufo_worker is not None:
+                gufo_worker.close()
+        finally:
+            _release_instance_lock(_INSTANCE_LOCK_HANDLE)
+            _INSTANCE_LOCK_HANDLE = None
 
 
 if __name__ == "__main__":

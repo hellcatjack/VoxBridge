@@ -15,6 +15,7 @@ dependencies = [
   "fastapi",
   "uvicorn",
   "numpy",
+  "regex",
   "websockets",
 ]
 

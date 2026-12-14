@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import shlex
+import sys
 import tomllib
 from pathlib import Path
 
@@ -11,6 +13,8 @@ PUBLIC_DOCS = (
     ROOT / "CHANGELOG.md",
     ROOT / "docs" / "API.md",
     ROOT / "docs" / "DEPLOYMENT.md",
+    ROOT / "docs" / "releases" / "2026-12-14-gufo-reading.md",
+    ROOT / "tools" / "gufo_lab" / "README.md",
     ROOT / "docs" / "SECURITY_SCAN.md",
 )
 USER_DOCS = PUBLIC_DOCS[:-1]
@@ -29,9 +33,28 @@ def test_public_release_documents_exist_and_are_linked():
         "CHANGELOG.md",
         "docs/API.md",
         "docs/DEPLOYMENT.md",
+        "docs/releases/2026-12-14-gufo-reading.md",
+        "tools/gufo_lab/README.md",
         "docs/SECURITY_SCAN.md",
     ):
         assert relative_path in readme
+
+
+def test_deployed_gufo_profile_parses_without_changing_qwen_client_contract(monkeypatch):
+    from voxbridge.asr.engines import ASREngineRegistry
+    from voxbridge.cli.demo_streaming_ws import parse_args
+
+    guide = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    profile = re.search(r"```text\n(--backend gufo .*?)\n```", guide, re.DOTALL)
+    assert profile
+    monkeypatch.setattr(sys, "argv", ["voxbridge-streaming-ws", *shlex.split(profile[1])])
+    args = parse_args()
+    assert (args.backend, args.asr_model_path) == ("gufo", "Qwen/Qwen3-ASR-0.6B")
+    assert (args.port, args.max_connections) == (8024, 1)
+    assert (args.stable_clause_target_latin_words, args.stable_clause_target_cjk_chars) == (10, 14)
+    assert args.segment_final_redecode and not args.final_redecode_on_stop
+    binding = ASREngineRegistry(object(), qwen_backend=args.backend).get()
+    assert binding.id == "qwen3-asr" and binding.streaming
 
 
 def test_public_user_documents_are_portable_and_sanitized():
@@ -243,18 +266,22 @@ def test_user_service_couples_translation_lifecycle_and_readiness():
     ).read_text(encoding="utf-8")
     deployment = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
 
-    assert "Type=forking" in translation
-    assert "PIDFile=/app/llama.cpp/build/bin/llama-server-normal.pid" in translation
-    assert "ExecStart=/app/llama.cpp/llama-server-normal.sh start" in translation
-    assert "ExecStop=/app/llama.cpp/llama-server-normal.sh stop" in translation
+    assert "Type=exec" in translation
+    assert "ExecStart=/app/llama.cpp/llama-server-normal.sh run" in translation
+    assert "PIDFile=" not in translation
+    assert "ExecStop=" not in translation and "ExecStopPost=" not in translation
+    assert "KillMode=control-group" in translation
     assert "PartOf=voxbridge-8024.service" in translation
     assert "Before=voxbridge-8024.service" in translation
-    assert "ExecStartPost=%h/.local/libexec/voxbridge-wait-translation" in translation
+    assert "ExecStartPost=" not in translation
     assert "Requires=voxbridge-translation.service" in dependency
     assert "After=voxbridge-translation.service" in dependency
-    assert "ExecStartPre" not in dependency
+    assert "ExecStartPre=%h/.local/libexec/voxbridge-wait-translation" in dependency
     assert "/v1/models" in readiness
-    assert "tencent/HY-MT1.5-1.8B-GGUF:Q8_0" in readiness
+    model = "tencent/Hy-MT3-1.8B-GGUF:Q8_0"
+    assert f"Environment=VOXBRIDGE_TRANSLATION_MODEL={model}" in dependency
+    assert f"${{VOXBRIDGE_TRANSLATION_MODEL:-{model}}}" in readiness
+    assert f"--translation-api-model {model}" in deployment
     assert "systemctl --user start voxbridge-8024.service" in deployment
     assert "systemctl --user stop voxbridge-8024.service" in deployment
 
