@@ -1868,8 +1868,7 @@ def test_backend_uses_single_state_per_ws_and_stops_on_finish():
     text = src.read_text(encoding="utf-8")
     assert "finish_requested = False" in text
     assert "finished = False" in text
-    assert "if consumer_task is None or consumer_task.done():" in text
-    assert "consumer_task = asyncio.create_task(_audio_consumer())" in text
+    assert text.count("consumer_task = asyncio.create_task(_audio_consumer())") == 1
     assert "if finish_mode == \"slice\":" not in text
     assert "break" in text
 

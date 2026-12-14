@@ -5322,6 +5322,163 @@ def test_http_index_not_blocked_by_vllm_streaming_call():
     assert not ws_errors
 
 
+@pytest.mark.parametrize("mode", ["live", "finish", "backlog"])
+def test_gufo_repeated_budget_failure_rotates_in_place(monkeypatch, tmp_path, mode):
+    from voxbridge.asr.gufo_guarded import GuardedASR
+
+    blocked, release = threading.Event(), threading.Event()
+
+    class Worker:
+        def __init__(self):
+            self.calls = []
+
+        def infer(self, sid, audio, language, context, limit, rollback=None):
+            self.calls.append((sid, audio.copy(), language, limit))
+            assert sid and language == "Japanese"
+            if len(self.calls) == 1:
+                return language, "今日はいい天気です。明日は"
+            if mode == "backlog" and len(self.calls) == 2:
+                blocked.set()
+                assert release.wait(5)
+            if sid == self.calls[0][0] or (mode != "finish" and len(self.calls) == 4):
+                raise RuntimeError("Gufo draft did not finish within the token budget")
+            return language, "雨が降ります。次の話題に移ります。"
+
+    monkeypatch.setattr(demo_streaming_ws, "_should_skip_stream_decode", lambda **kw: False)
+    args = _args()
+    args.backend = "gufo"
+    args.max_connections = 1
+    args.chunk_size_sec = .6
+    args.consumer_batch_sec = .6
+    args.audio_queue_size = 64
+    args.backpressure_max_queue_sec = 15
+    args.segment_overlap_sec = .4
+    args.segment_hard_cut_sec = 45
+    args.segment_final_redecode = True
+    args.final_redecode_on_stop = False
+    args.subtitle_trace_log = True
+    args.subtitle_trace_log_file = str(tmp_path / "recover.trace")
+    worker = Worker()
+    engine = GuardedASR(worker, None, overlap_sec=.4, hard_cut_sec=45)
+    translated = threading.Event()
+
+    class Translator(_FakeTranslator):
+        def translate(self, text, source_language=None, target_language=None):
+            if "雨が降ります" in text:
+                translated.set()
+            return super().translate(text, source_language, target_language)
+
+    translator = Translator()
+    extra_samples = {"live": 4 * 9600, "finish": 0, "backlog": 53 * 3200}[mode]
+    audio = np.arange(19200 + extra_samples, dtype=np.int32).astype("<i2")
+    with TestClient(_create_app(args, engine, translator=translator)) as client:
+        with client.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json(dict(type="start", translation_direction="ja2zh"))
+            assert _receive_until_type(ws, "started")["translation_direction"] == "ja2zh"
+            ws.send_bytes(audio[:9600].tobytes())
+            _receive_until_type(ws, "partial")
+            ws.send_bytes(audio[9600:19200].tobytes())
+            if mode == "backlog":
+                try:
+                    assert blocked.wait(2)
+                    for part in np.split(audio[19200:], 53):
+                        ws.send_bytes(part.tobytes())
+                    ws.send_json(dict(type="ping"))
+                    _receive_until_type(ws, "pong")
+                finally:
+                    release.set()
+            elif mode == "live":
+                for part in np.split(audio[19200:], 4):
+                    ws.send_bytes(part.tobytes())
+            if mode != "finish":
+                assert translated.wait(2), "recovery must resume live translation before finish"
+            ws.send_json(dict(type="finish"))
+            rows = []
+            while True:
+                row = ws.receive_json()
+                assert row["type"] not in {"error", "sentence_reset"}
+                rows.append(row)
+                if row["type"] == "final":
+                    break
+    final = rows[-1]["committed_text"]
+    assert final.count("今日はいい天気です") == final.count("雨が降ります") == 1
+    assert any("雨が降ります" in text and lang == "Japanese" for text, lang, _ in translator.calls)
+    assert worker.calls[0][0] != worker.calls[-1][0]
+    np.testing.assert_array_equal(worker.calls[-1][1], audio[3200:] / 32768)
+    trace = [json.loads(line) for line in Path(args.subtitle_trace_log_file).read_text().splitlines()]
+    assert sum(r["event"] == "asr_recovery_rotation" for r in trace) == 1
+    assert sum(r["event"] == "start_applied" for r in trace) == 1
+    assert not any(r["event"] == "audio_consumer_stopped" for r in trace)
+    if mode == "backlog":
+        close = next(r for r in trace if r["event"] == "ws_close")
+        assert close["queue_depth_peak"] == 53 and close["queue_dropped"] == 0
+
+
+@pytest.mark.parametrize("waiting_frames", [None, 0, 1, 3, 85],
+                         ids=["finish", "idle", "full", "spill", "pressure"])
+def test_failed_audio_consumer_releases_single_connection(waiting_frames):
+    from starlette.websockets import WebSocket
+
+    release = threading.Event()
+    started = threading.Event()
+
+    class FailingASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            started.set()
+            release.wait(timeout=4)
+            raise RuntimeError("private worker error")
+
+    async def run():
+        args = _args()
+        args.backend = "gufo"
+        args.audio_queue_size = args.max_connections = 1
+        app = _create_app(args, FailingASR())
+        endpoint = next(r.endpoint for r in app.routes if r.path == "/ws")
+        incoming = asyncio.Queue()
+        messages = []
+
+        async def send(event):
+            if "text" in event:
+                messages.append(json.loads(event["text"]))
+
+        def connect():
+            incoming.put_nowait({"type": "websocket.connect"})
+            ws = WebSocket(dict(type="websocket", path="/ws", headers=[],
+                                client=("localhost", 12345), app=app), incoming.get, send)
+            return asyncio.create_task(endpoint(ws))
+
+        task = connect()
+        frame = dict(type="websocket.receive", bytes=np.array([1200, -1200]*1600, dtype="<i2").tobytes())
+        incoming.put_nowait(dict(type="websocket.receive", text=json.dumps(
+            dict(type="start", translation_direction="ja2zh"))))
+        incoming.put_nowait(frame)
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            for _ in range(waiting_frames or 0):
+                incoming.put_nowait(frame)
+            if waiting_frames is None:
+                incoming.put_nowait(dict(type="websocket.receive", text='{"type":"finish"}'))
+            elif waiting_frames:
+                incoming.put_nowait(dict(type="websocket.receive", text=json.dumps(
+                    dict(type="audio_silence", duration_ms=900,
+                         capture_sample_index=(waiting_frames + 1)*3200 + 14400))))
+            await asyncio.sleep(.08)
+        finally:
+            release.set()
+        await asyncio.wait_for(task, 2)
+        assert messages[-1]["type"] == "error"
+        assert "reconnect" in messages[-1]["message"]
+        assert "private" not in messages[-1]["message"]
+        incoming = asyncio.Queue()
+        retry = connect()
+        incoming.put_nowait(dict(type="websocket.disconnect", code=1000))
+        await asyncio.wait_for(retry, 2)
+        assert messages[-1]["type"] == "ready"
+
+    asyncio.run(run())
+
+
 def test_audio_queue_spills_small_frames_without_dropping_audio():
     class BlockingASR(_FakeASR):
         def __init__(self):

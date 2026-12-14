@@ -79,6 +79,27 @@ class Scripted:
 
 
 class StreamTests(unittest.TestCase):
+    def test_optional_term_check_failure_does_not_discard_or_retry_draft(self):
+        class FailCheck(Scripted):
+            attempts = 0
+
+            def infer(self, sid, *args):
+                if not sid:
+                    self.attempts += 1
+                    raise EOFError()
+                return super().infer(sid, *args)
+
+        worker = FailCheck("Lumen Lumen Lumen", "They saw Lumon again.",
+                           "They saw Lumon again. Later.")
+        engine = GuardedASR(worker, None, overlap_sec=.4, hard_cut_sec=.6)
+        first = engine.init_streaming_state(language="English")
+        engine.streaming_transcribe(np.ones(9600), first)
+        second = engine.init_streaming_state(language="English")
+        second.audio_accum = first.audio_accum[-6400:].copy()
+        engine.streaming_transcribe(np.ones(19200), second)
+        self.assertEqual(worker.attempts, 1)
+        self.assertEqual(list(second.drafts), ["They saw Lumon again.", "They saw Lumon again. Later."])
+
     def test_idle_buffer_events_do_not_count_as_new_checks(self):
         from replay import Probe
 

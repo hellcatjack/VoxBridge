@@ -3,6 +3,7 @@
 import socket
 import struct
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -58,6 +59,72 @@ class StateTests(unittest.TestCase):
         self.model.streaming_transcribe(np.zeros(28800), state)
         self.assertEqual([c[-1] for c in self.worker.calls], [0xffffffff, 0xffffffff, 7])
         self.assertEqual(self.worker.calls[-1][4], 32)
+
+    def test_budget_recovery_rebuilds_same_audio_before_resuming_prefix(self):
+        state = self.model.init_streaming_state(language="Japanese", context="term",
+                                                unfixed_chunk_num=1)
+        infer = Mock(side_effect=[("ja", "a"), RuntimeError("token budget"),
+                                  ("ja", "ab"), ("ja", "abc")])
+        self.worker.infer = infer
+        x = np.arange(28800, dtype=np.int16)
+        self.model.streaming_transcribe(x, state)
+        calls = [c.args for c in infer.call_args_list]
+        self.assertEqual([c[4:] for c in calls], [(32, 0xffffffff), (32, 5),
+                                                 (512, 0xffffffff), (32, 5)])
+        self.assertIs(calls[1][1], calls[2][1])
+        self.assertEqual(calls[2][2:4], ("Japanese", "term"))
+        self.assertEqual((state.text, state.chunk_id), ("abc", 3))
+        np.testing.assert_array_equal(state.audio_accum, x / 32768)
+
+    def test_failed_recovery_keeps_pcm_and_prior_draft_until_next_step_or_finish(self):
+        for finish in (True, False):
+            state = self.model.init_streaming_state()
+            self.worker.infer = Mock(side_effect=[
+                ("en", "a"), EOFError(), ("en", "") if finish else OSError(),
+                ("en", "ab"),
+            ])
+            x = np.arange(28800, dtype=np.int16)
+            self.model.streaming_transcribe(x[:19200], state)
+            self.assertEqual((state.text, state.chunk_id, state.decode_pending), ("a", 1, True))
+            if not finish:
+                self.model.streaming_transcribe(x[19200:], state)
+            self.model.finish_streaming_transcribe(state)
+            self.assertEqual((state.text, state.chunk_id, state.decode_pending), ("ab", 2, False))
+            self.assertEqual(self.worker.infer.call_count, 4)
+            recovered = self.worker.infer.call_args.args
+            self.assertEqual(recovered[4:], (512, 0xffffffff))
+            np.testing.assert_array_equal(recovered[1], x[:19200 if finish else 28800] / 32768)
+
+    def test_persistent_failure_backs_off_then_recovers_latest_window(self):
+        state = self.model.init_streaming_state()
+        self.worker.infer = Mock(side_effect=TimeoutError())
+        audio = np.arange(288000, dtype=np.float32)
+        self.model.streaming_transcribe(audio[:9600], state)
+        self.model.streaming_transcribe(audio[9600:19200], state)
+        self.assertTrue(state.decode_pending)
+        self.assertGreater(state.retry_at, 0)
+        state.retry_at = float("inf")
+        self.model.streaming_transcribe(audio[19200:-9600], state)
+        self.assertEqual(self.worker.infer.call_count, 3)
+        self.assertEqual(state.chunk_id, 0)
+        self.assertEqual(len(state.buffer), 240000)
+        state.retry_at = 0
+        self.worker.infer = Mock(return_value=("ja", "resumed"))
+        self.model.streaming_transcribe(audio[-9600:], state)
+        np.testing.assert_array_equal(state.audio_accum, audio[-249600:])
+        self.assertEqual(len(self.worker.infer.call_args_list[0].args[1]), 48000)
+        self.assertEqual(state.text, "resumed")
+        self.assertFalse(state.decode_pending)
+        self.assertEqual(state.recovery_failures, 0)
+
+    def test_failed_mid_batch_retains_all_unconsumed_samples(self):
+        state = self.model.init_streaming_state()
+        self.worker.infer = Mock(side_effect=[("ja", "ok"), EOFError(), EOFError()])
+        audio = np.arange(30000, dtype=np.int16)
+        self.model.streaming_transcribe(audio, state)
+        self.assertEqual((state.chunk_id, state.text), (1, "ok"))
+        np.testing.assert_array_equal(state.audio_accum, audio[:9600] / 32768)
+        np.testing.assert_array_equal(state.buffer, audio[9600:] / 32768)
 
     def test_invalid_audio_not_sent(self):
         state = self.model.init_streaming_state()

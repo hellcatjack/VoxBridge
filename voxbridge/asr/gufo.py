@@ -8,11 +8,16 @@ import socket
 import struct
 import subprocess
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
 
 RATE = 16000
+FULL_ROLLBACK = 0xffffffff
+FULL_DECODE_LIMIT = 512
+WORKER_ERRORS = (RuntimeError, EOFError, OSError, UnicodeError, subprocess.SubprocessError)
+logger = logging.getLogger(__name__)
 
 
 def _floats(samples):
@@ -78,7 +83,7 @@ class Worker:
     def _response(self):
         lang_len, size = struct.unpack("<II", self._read(8))
         if lang_len > 64 or size > 1024 * 1024:
-            raise ValueError("invalid Gufo response lengths")
+            raise RuntimeError("invalid Gufo response lengths")
         lang = self._read(lang_len).decode("utf8")
         text = self._read(size).decode("utf8")
         if lang == "ERROR":
@@ -112,8 +117,9 @@ class Worker:
 class GufoASR:
     """Expose revisable hypotheses, including a short tail, to VoxBridge."""
 
-    def __init__(self, worker, processor, *, prefix=False):
+    def __init__(self, worker, processor, *, prefix=False, recovery_buffer_sec=15.0):
         self.prefix = prefix
+        self.recovery_samples = round(recovery_buffer_sec * RATE)
         self.worker = worker
         self.processor = processor
         self.ids = itertools.count(1)
@@ -128,20 +134,55 @@ class GufoASR:
             sid=next(self.ids), force_language=language, context=context,
             unfixed_chunk_num=unfixed_chunk_num, unfixed_token_num=unfixed_token_num,
             language=language or "", text="", chunk_id=0, chunk_size_samples=samples,
+            decode_pending=False, recovery_failures=0, retry_at=0.0,
             buffer=np.empty(0, np.float32), audio_accum=np.empty(0, np.float32),
         )
 
-    def _step(self, state, size):
-        audio = np.concatenate((state.audio_accum, state.buffer[:size]))
-        if len(audio) > 200:
-            # Only the suffix counts against Qwen's per-step generation budget.
-            rollback = 0xffffffff
+    def _draft(self, state, audio):
+        request = (state.sid, audio, state.force_language, state.context)
+        if not state.decode_pending:
+            rollback = FULL_ROLLBACK
             if self.prefix and state.chunk_id >= state.unfixed_chunk_num:
                 rollback = state.unfixed_token_num
-            lang, text = self.worker.infer(
-                state.sid, audio, state.force_language, state.context,
-                self.sampling_params.max_tokens if self.prefix else 512, rollback
-            )
+            try:
+                return self.worker.infer(
+                    *request, self.sampling_params.max_tokens if self.prefix else FULL_DECODE_LIMIT,
+                    rollback,
+                )
+            except WORKER_ERRORS as exc:
+                reason = "token_budget" if "token budget" in str(exc) else type(exc).__name__
+                logger.warning("Gufo draft failed sid=%d chunk=%d samples=%d reason=%s",
+                               state.sid, state.chunk_id, len(audio), reason)
+
+        # Rebuild from PCM, not the failed prefix. Draft checks for EOS and
+        # seeds the next incremental call, unlike a separate endpoint review.
+        try:
+            result = self.worker.infer(*request, FULL_DECODE_LIMIT, FULL_ROLLBACK)
+            if state.text and not result[1].strip():
+                raise RuntimeError("empty Gufo recovery")
+        except WORKER_ERRORS as exc:
+            logger.warning("Gufo recovery failed sid=%d samples=%d error=%s pending=%s",
+                           state.sid, len(audio), type(exc).__name__, state.decode_pending)
+            state.recovery_failures += 1
+            if state.recovery_failures > 1:
+                state.retry_at = time.monotonic() + min(2.0, 0.5 * (state.recovery_failures - 1))
+            state.decode_pending = True
+            return None
+        logger.warning("Gufo draft recovered sid=%d samples=%d", state.sid, len(audio))
+        state.decode_pending = False
+        state.recovery_failures = 0
+        state.retry_at = 0.0
+        return result
+
+    def _step(self, state, size):
+        audio = np.concatenate((state.audio_accum, state.buffer[:size]))
+        draft = self._draft(state, audio) if len(audio) > 200 else None
+        if state.decode_pending:
+            # Keep the last successful audio/text pair intact. The entire
+            # unconsumed suffix can move to a fresh segment, even mid-batch.
+            return
+        if draft is not None:
+            lang, text = draft
             state.language, state.text = lang or state.force_language or "", text
             state.chunk_id += 1
         state.audio_accum = audio
@@ -149,12 +190,29 @@ class GufoASR:
 
     def streaming_transcribe(self, pcm16k, state):
         state.buffer = np.concatenate((state.buffer, _floats(pcm16k)))
+        if state.decode_pending:
+            # A fresh segment can fail too (e.g. a GPU outage). Keep a
+            # bounded live window, not an ever-growing retry of the same PCM.
+            if time.monotonic() >= state.retry_at and len(state.buffer) >= state.chunk_size_samples:
+                # A coalesced backlog can be larger than the retry window.
+                # Decode the oldest part first, then resume normal increments.
+                retry_samples = max(3 * RATE, state.chunk_size_samples)
+                self._step(state, min(len(state.buffer), retry_samples))
+            if state.decode_pending:
+                limit = max(self.recovery_samples, state.chunk_size_samples)
+                if len(state.buffer) > limit:
+                    logger.warning("Gufo recovery overflow sid=%d dropped_samples=%d",
+                                   state.sid, len(state.buffer) - limit)
+                    state.buffer = state.buffer[-limit:].copy()
+                return state
         while len(state.buffer) >= state.chunk_size_samples:
             self._step(state, state.chunk_size_samples)
+            if state.decode_pending:
+                break
         return state
 
     def finish_streaming_transcribe(self, state):
-        if len(state.buffer):
+        if len(state.buffer) or state.decode_pending:
             self._step(state, len(state.buffer))
         return state
 

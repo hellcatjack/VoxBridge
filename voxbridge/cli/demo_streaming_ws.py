@@ -9432,7 +9432,7 @@ def _create_app(
 
         async def _maybe_idle_tail_commit() -> None:
             nonlocal last_idle_commit_at, last_text_advance_at
-            if finish_requested or stop_consumer.is_set():
+            if finish_requested or stop_consumer.is_set() or getattr(state, "decode_pending", False):
                 return
             snapshot = str(last_text_snapshot or "").strip()
             if not snapshot:
@@ -9577,17 +9577,18 @@ def _create_app(
             snapshot_language: str,
             force_finalize: bool,
             cut_boundary_end: int = 0,
+            recovery_state: Any = None,
         ) -> bool:
             nonlocal state, seq, last_text_snapshot, last_text_advance_at, last_idle_commit_at, last_partial_emit_at
             nonlocal segment_final_context_applied
-            if finish_requested or stop_consumer.is_set():
+            if (finish_requested and recovery_state is None) or stop_consumer.is_set():
                 return False
             if not use_vllm_streaming:
                 return False
 
             async with state_lock:
                 local_state = state
-            if local_state is None:
+            if local_state is None or (recovery_state is not None and local_state is not recovery_state):
                 return False
 
             hard_cut_mid_speech = _is_hard_cut_mid_speech(
@@ -9625,11 +9626,22 @@ def _create_app(
             try:
                 context_final_applied = False
                 async with infer_lock:
-                    await _flush_pending_decode_tail(
-                        local_state,
-                        reason=str(reason or "segment_finalize"),
-                    )
-                    await asyncio.to_thread(asr.finish_streaming_transcribe, local_state)
+                    if recovery_state is None:
+                        await _flush_pending_decode_tail(
+                            local_state,
+                            reason=str(reason or "segment_finalize"),
+                        )
+                        await asyncio.to_thread(asr.finish_streaming_transcribe, local_state)
+                    if getattr(local_state, "decode_pending", False):
+                        if not local_state.chunk_id:
+                            return False
+                        # Don't feed a failed window through endpoint review.
+                        # Rotate at the last successful draft, never at the
+                        # end of the batch that happened to trigger it.
+                        recovery_state = local_state
+                        reason = "hard_cut"
+                        hard_cut_mid_speech = True
+                        fast_live_hard_cut = True
                     _guard_streaming_context_output(local_state, reason=str(reason or "segment_finalize"))
                     if fast_live_hard_cut:
                         local_state._voxbridge_segment_final_redecode_validated = True
@@ -9962,6 +9974,16 @@ def _create_app(
             )
             if int(overlap_audio.size) > 0:
                 new_state.audio_accum = overlap_audio
+            if recovery_state is not None:
+                # Already accounted for by VAD and the source timeline. Do not
+                # push it onto the input queue or count it a second time.
+                new_state.buffer = recovery_state.buffer.copy()
+                new_state.decode_pending = True
+                _trace_event(
+                    "asr_recovery_rotation", from_sid=int(recovery_state.sid),
+                    to_sid=int(new_state.sid), retained_samples=len(new_state.buffer),
+                    overlap_samples=len(overlap_audio), queue_depth=audio_queue.qsize(),
+                )
             if (
                 reason == "vad_silence"
                 and not tts_runtime.enabled
@@ -11652,6 +11674,34 @@ def _create_app(
             audio_spill_generation = None
             return dropped
 
+        def _check_audio_consumer() -> None:
+            if consumer_task is None or not consumer_task.done():
+                return
+            cause = None if consumer_task.cancelled() else consumer_task.exception()
+            if finish_requested and not consumer_task.cancelled() and cause is None:
+                return
+            _trace_event("audio_consumer_stopped", cause=type(cause).__name__,
+                         queue_depth=audio_queue.qsize(), queue_samples=int(queue_samples))
+            raise RuntimeError("Audio processing stopped; please reconnect") from cause
+
+        async def _receive_while_consuming():
+            # An idle client cannot wake us when the decoder fails.
+            receive = asyncio.create_task(websocket.receive())
+            try:
+                await asyncio.wait(
+                    (receive, consumer_task), timeout=float(args.idle_timeout_sec),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                _check_audio_consumer()
+                if not receive.done():
+                    raise asyncio.TimeoutError
+                return receive.result()
+            finally:
+                if not receive.done():
+                    receive.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await receive
+
         async def _enqueue_audio(gen: int, wav: np.ndarray) -> None:
             nonlocal queue_samples
             now_mono = time.monotonic()
@@ -11719,8 +11769,7 @@ def _create_app(
                 )
                 while backpressure.evaluate(int(queue_samples)).pause_ingress:
                     _flush_audio_spill()
-                    if consumer_task is not None and consumer_task.done():
-                        break
+                    _check_audio_consumer()
                     await asyncio.sleep(0.005)
                 _flush_audio_spill()
                 recovered = backpressure.evaluate(int(queue_samples))
@@ -11751,11 +11800,12 @@ def _create_app(
         async def _enqueue_client_silence(gen: int, span: ClientSilenceSpan) -> None:
             # A control span is an ordering barrier. Flush older spill audio before
             # placing it in the consumer queue and never count it as PCM pressure.
-            while audio_spill_parts:
+            while audio_spill_parts or audio_queue.full():
+                _check_audio_consumer()
                 _flush_audio_spill()
-                if audio_spill_parts:
+                if audio_spill_parts or audio_queue.full():
                     await asyncio.sleep(0.005)
-            await audio_queue.put((int(gen), span))
+            audio_queue.put_nowait((int(gen), span))
             stats.queue_depth_peak = max(stats.queue_depth_peak, int(audio_queue.qsize()))
             _trace_event(
                 "client_silence_queued",
@@ -12170,6 +12220,37 @@ def _create_app(
                         await asyncio.to_thread(asr.streaming_transcribe, wav, local_state)
                         decode_call_ms = (time.monotonic() - decode_started) * 1000
                         decode_chunk_after = getattr(local_state, "chunk_id", None)
+                    if local_state is not state or gen != state_generation:
+                        continue
+                    if getattr(local_state, "decode_pending", False):
+                        _trace_event("asr_draft_deferred", chunk_id=decode_chunk_after,
+                                     window_samples=len(local_state.audio_accum),
+                                     pending_samples=len(local_state.buffer))
+                        if not decode_chunk_after or not await _finalize_segment_and_rotate(
+                            reason="hard_cut", seq_hint=seq,
+                            snapshot_text=last_text_snapshot,
+                            snapshot_language=language_hint,
+                            force_finalize=False, recovery_state=local_state,
+                        ):
+                            continue
+                        if gen != state_generation:
+                            continue
+                        # Replay once now, even if the next message is silence.
+                        # A failing fresh window backs off on subsequent input.
+                        local_state = state
+                        vad_signal = {}
+                        decode_chunk_before = 0
+                        async with infer_lock:
+                            await asyncio.to_thread(asr.streaming_transcribe, np.empty(0, np.float32), local_state)
+                        if local_state.decode_pending:
+                            continue
+                        decode_chunk_after = local_state.chunk_id
+                        decode_call_ms = (time.monotonic() - decode_started) * 1000
+                        _trace_event("asr_recovery_replayed", sid=local_state.sid,
+                                     samples=len(local_state.audio_accum))
+                    async with state_lock:
+                        if local_state is not state or gen != state_generation:
+                            continue
                         if qwen_submission_mode != "off" and session_force_language == "Chinese":
                             decode_evidence = type(decode_chunk_before) is int and type(decode_chunk_after) is int
                             decode_advance = max(0, decode_chunk_after - decode_chunk_before) if decode_evidence else None
@@ -12185,9 +12266,6 @@ def _create_app(
                             getattr(local_state, "_voxbridge_stream_decode_count", 0) or 0
                         ) + 1
                         _guard_streaming_context_output(local_state, reason="partial")
-                    async with state_lock:
-                        if local_state is not state or gen != state_generation:
-                            continue
                         seq += 1
                         payload = {
                             "type": "partial",
@@ -12406,7 +12484,7 @@ def _create_app(
                 stream_decode_count = int(
                     getattr(local_state, "_voxbridge_stream_decode_count", 0) or 0
                 )
-                if stream_decode_count > 0:
+                if stream_decode_count > 0 or getattr(local_state, "decode_pending", False):
                     async with infer_lock:
                         await _flush_pending_decode_tail(
                             local_state,
@@ -12756,10 +12834,7 @@ def _create_app(
 
             while True:
                 try:
-                    msg = await asyncio.wait_for(
-                        websocket.receive(),
-                        timeout=float(args.idle_timeout_sec),
-                    )
+                    msg = await _receive_while_consuming()
                 except asyncio.TimeoutError:
                     await _send_json({"type": "error", "message": "idle timeout"})
                     break
@@ -13089,8 +13164,7 @@ def _create_app(
                                 translation_target_language=str(translation_runtime.target_language or ""),
                                 **context_metadata,
                             )
-                            if consumer_task is None or consumer_task.done():
-                                consumer_task = asyncio.create_task(_audio_consumer())
+                            _check_audio_consumer()
                             await _send_json(
                                 {
                                     "type": "started",
@@ -13245,7 +13319,8 @@ def _create_app(
                             note="drain_for_tail_accuracy",
                         )
                         if consumer_task is not None:
-                            await consumer_task
+                            await asyncio.wait((consumer_task,))
+                            _check_audio_consumer()
                         break
 
                     if msg_type == "ping":

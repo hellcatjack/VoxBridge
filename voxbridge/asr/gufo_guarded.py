@@ -11,7 +11,7 @@ from weakref import ref
 import numpy as np
 import regex
 
-from .gufo import GufoASR, RATE, _floats
+from .gufo import GufoASR, RATE, WORKER_ERRORS, _floats, logger
 
 
 def load_gufo(args):
@@ -33,7 +33,8 @@ def load_gufo(args):
     worker = Worker(binary, weights)
     try:
         asr = GuardedASR(worker, processor, overlap_sec=args.segment_overlap_sec,
-                         hard_cut_sec=args.segment_hard_cut_sec)
+                         hard_cut_sec=args.segment_hard_cut_sec,
+                         recovery_buffer_sec=max(15.0, getattr(args, "backpressure_max_queue_sec", 15.0)))
         asr.sampling_params.max_tokens = args.max_new_tokens
         return asr
     except BaseException:
@@ -170,8 +171,8 @@ def verified_change(text, proposal, check):
 class GuardedASR(GufoASR):
     """One live Gufo stream, with bounded evidence tied to exact input audio."""
 
-    def __init__(self, worker, processor, *, overlap_sec, hard_cut_sec):
-        super().__init__(worker, processor, prefix=True)
+    def __init__(self, worker, processor, *, overlap_sec, hard_cut_sec, recovery_buffer_sec=15.0):
+        super().__init__(worker, processor, prefix=True, recovery_buffer_sec=recovery_buffer_sec)
         self._recent = None
         self._boundary = None
         self.overlap = round(overlap_sec * RATE)
@@ -203,10 +204,16 @@ class GuardedASR(GufoASR):
             if proposal:
                 # Never carry a hint over silence or into the stream prompt.
                 # At most one independent verification in a rotated state.
-                _, check = self.worker.infer(0, state.audio_accum, state.force_language,
-                                             proposal[2], 512)
-                state.checked = proposal, check
-                state.term_check = (proposal, check)
+                try:
+                    _, check = self.worker.infer(0, state.audio_accum, state.force_language,
+                                                 proposal[2], 512)
+                except WORKER_ERRORS as exc:
+                    logger.warning("Gufo term check skipped sid=%d error=%s",
+                                   state.sid, type(exc).__name__)
+                    state.terms = ()
+                else:
+                    state.checked = proposal, check
+                    state.term_check = (proposal, check)
         if state.checked:
             state.text = verified_change(state.text, *state.checked)
         if self.overlap and self.hard_cut and len(state.audio_accum) >= self.hard_cut:

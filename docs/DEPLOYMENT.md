@@ -209,6 +209,20 @@ they are not a display width, hard audio cut or the experimental adaptive
 submission policy. The 32-token ASR budget is separate from the translation
 generation cap. Gufo does not allocate a vLLM EngineCore or use its cache flags.
 
+On a failed streaming draft, the adapter retries the same segment from PCM
+without a fixed token prefix (512-token ceiling, end token required). A failed
+worker is reaped before its replacement starts. Look for `Gufo draft failed`
+and `Gufo draft recovered` in the application log. If recovery fails, the last
+successful draft becomes the cut point. VoxBridge keeps the connection,
+translation queue and subtitle history, then replays the undecoded audio
+with the configured overlap in a fresh segment (`asr_recovery_rotation`).
+If even a fresh window fails, retries back off up to two seconds while
+input continues. The pending window covers the queue pressure limit (at
+least 15 seconds or one chunk). The decoder drains the oldest audio first.
+`Gufo recovery overflow` reports any samples discarded
+during a prolonged outage. An unexpected consumer crash still releases
+the connection; check `audio_consumer_stopped` and `ws_close` in the trace.
+
 For a backend change, wait until capture and listeners are idle. Save the
 working unit privately, stop `voxbridge-8024.service` and verify the old ASR
 process and listener have exited. Never start both engines on the same GPU.
