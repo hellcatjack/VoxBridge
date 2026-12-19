@@ -74,6 +74,7 @@ def test_japanese_direction_persists_and_starts_with_japanese_asr(main_page, sou
     page.locator("#btnStart").click()
     page.wait_for_function("window.__starts.length === 1 && window.__subtitleDebug.getState().running")
     assert page.evaluate("window.__starts[0].translation_direction") == "ja2zh"
+    assert page.evaluate("window.__starts[0].translation_preview") is True
     assert page.evaluate("window.__starts[0].language") == "Japanese"
     assert page.locator("#translationDirectionSelect").input_value() == "ja2zh"
     assert page.locator("#translationDirectionSelect").is_disabled()

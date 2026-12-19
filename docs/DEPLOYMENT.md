@@ -233,6 +233,38 @@ the configured application log. There is no automatic CPU/vLLM fallback.
 For rollback, stop and verify again, restore the saved vLLM unit including
 its memory limits, reload systemd and start the same service.
 
+### Translation preview profile
+
+The main page requests [revisable previews](API.md#translation_preview).
+The 8024 service uses the following overrides in its existing `ExecStart`.
+Replace any existing values rather than appending duplicate flags.
+
+```text
+--translation-min-interval-sec 1.2
+--translation-min-delta-chars 12
+--translation-preview-gpu-target 0
+```
+
+| Option | CLI default | 8024 behavior |
+| --- | ---: | --- |
+| `--translation-min-interval-sec` | 0.25 | Allow another request for the same tail after 1.2 s. |
+| `--translation-min-delta-chars` | 6 | Double the interval to 2.4 s for a length change of 0–11 characters. |
+| `--translation-preview-gpu-target` | 0 | No GPU sampler or adaptive pauses. This is not a utilization cap. |
+
+The first eligible preview skips the interval. Committed translations and
+TTS do not wait for a preview timer. To restore the previous 8024 refresh
+rate, change just the interval to `0.4`. To disable previews for a client,
+omit `translation_preview` from `start`; setting the GPU target to zero
+disables only load monitoring.
+
+After changing a user unit, wait for capture and listeners to be idle,
+run `systemctl --user daemon-reload`, then restart `voxbridge-8024.service`.
+Reload the web page and confirm `started.translation_preview` is true.
+Compare `translation_preview_sent` with `translation_preview_done` to
+distinguish updates sent to the client from completed inference requests.
+Neither counter measures browser rendering. See the
+[replay measurements](releases/2026-12-19-translation-preview.md).
+
 ### Couple the translation API lifecycle
 
 The production host can make the existing Q8_0 llama.cpp translation server a

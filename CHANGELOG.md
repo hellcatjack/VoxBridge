@@ -6,6 +6,9 @@ All notable public changes to VoxBridge are documented here.
 
 ### Added
 
+- Added opt-in WebSocket translation previews for uncommitted speech. The
+  main page requests them automatically. Late previews cannot overwrite a
+  newer draft, and only committed translations can reach TTS.
 - Added a guarded Gufo HIP backend for cached Qwen3-ASR-0.6B on AMD
   `gfx1151`. The 8024 deployment selects it explicitly. The CLI default
   remains vLLM and the WebSocket engine ID remains `qwen3-asr`.
@@ -21,6 +24,10 @@ All notable public changes to VoxBridge are documented here.
 
 ### Changed
 
+- The 8024 profile spaces preview revisions by at least 1.2 seconds, or
+  2.4 seconds for length changes below 12 characters. The first preview
+  does not wait for this interval. Adaptive GPU throttling is off.
+  See [timing and GPU measurements](docs/releases/2026-12-19-translation-preview.md).
 - Replaced independently scrolling subtitle panes and the draggable divider
   with one reading flow. Paired paragraphs use aligned columns when space and
   type size permit, otherwise the translation sits directly above its source.

@@ -72,6 +72,60 @@ def test_streaming_text_keeps_left_edge_and_all_content(main_page, size, source,
     assert page.locator("#readingFlow").evaluate("el => getComputedStyle(el).textAlign") == "start"
 
 
+@pytest.mark.parametrize("mode", ["paired", "target", "source"])
+def test_translation_preview_is_revised_in_place_and_never_resurrected(main_page, mode):
+    page = main_page
+    _prepare(page, width=390, height=844, mode=None if mode == "paired" else mode)
+    result = page.evaluate("""() => {
+      const feed = msg => window.__subtitleDebug.feed(msg);
+      const reading = {paragraph_id:'s1'};
+      const target = () => document.querySelector('#readingFlow .pair-target')?.textContent || '';
+      const partial = (id, text) => feed({type:'partial', preview_id:id, text,
+        tentative_text:text, tail_reading:reading, is_stable:false});
+      const show = (id, translation) => feed({type:'translation_preview', preview_id:id, translation});
+      partial(1, 'The next');
+      show(1, '下一位');
+      const node = document.querySelector('#readingFlow .reading-pair');
+      const values = [target()];
+      partial(2, 'The next stop.');
+      show(1, 'stale');
+      values.push(target());
+      show(2, '下一站。');
+      values.push(target());
+      feed({type:'sentence_committed', sentence_id:'s1', text:'The next stop.', reading,
+        tentative_text:'', preview_translation:'下一站。', is_stable:true});
+      values.push(target());
+      feed({type:'sentence_translation', sentence_id:'s1', translation:'下一站到了。', reading});
+      show(2, 'stale');
+      values.push(target());
+      return [values,node===document.querySelector('#readingFlow .reading-pair'),
+        document.querySelectorAll('#readingFlow .reading-pair').length];
+    }""")
+    assert result[0] == ([""]*5 if mode == "source" else ["下一位", "下一位", "下一站。", "下一站。", "下一站到了。"])
+    assert result[1:] == [True, 1]
+
+
+def test_inexact_preview_bridges_commit_without_changing_history(main_page):
+    _prepare(main_page)
+    result = main_page.evaluate("""() => {
+      const feed = msg => window.__subtitleDebug.feed(msg);
+      const reading = {paragraph_id:'s1'};
+      const target = () => document.querySelector('#readingFlow .pair-target').textContent;
+      feed({type:'partial', text:'The next', tentative_text:'The next', preview_id:4, tail_reading:reading});
+      feed({type:'translation_preview', preview_id:4, translation:'下一位'});
+      feed({type:'sentence_committed', sentence_id:'s1', text:'The next stop.', reading,
+            tentative_text:'', is_stable:true});
+      const shown = target();
+      feed({type:'partial', text:'Another train', tentative_text:'Another train', preview_id:5,
+            tail_reading:{paragraph_id:'s2'}});
+      feed({type:'translation_preview', preview_id:5, translation:'另一班车'});
+      const history = target();
+      feed({type:'sentence_translation', sentence_id:'s1', translation:'下一站。', reading});
+      return [shown, history, target()];
+    }""")
+    assert result == ["下一位", "", "下一站。"]
+
+
 def test_translation_skips_pending_rows_and_preserves_source_order(main_page):
     page = main_page
     _prepare(page)

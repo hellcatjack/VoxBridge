@@ -147,6 +147,7 @@ Zipformer XL 已在 UI 与服务端禁用。即使保留旧模型目录配置，
 
 ### 当前主线状态与验证记录
 
+- [实时预译与更新频率](docs/releases/2026-12-19-translation-preview.md)：预译与正式译文的交接、8024 固定间隔，以及原速回放的延迟和 GPU 占用对比。
 - [Gufo 与同步阅读](docs/releases/2026-12-14-gufo-reading.md)：当前部署参数、验证范围和回滚检查。
 - [9 月主线归档](docs/releases/2026-09-12-main-handoff.md)：此前的 Qwen 生产边界和播放验收记录。
 - [Qwen 本地优化实验](docs/benchmarks/2026-09-12-qwen-local-optimization.md)：较小子句策略未通过质量门槛，生产仅使用 `off/shadow`，不启用实验性 `adaptive`。
@@ -155,6 +156,10 @@ Zipformer XL 已在 UI 与服务端禁用。即使保留旧模型目录配置，
 本次 Gufo 与阅读界面更新不调整 TTS 播放、HLS 或 Auto 选速。浏览器模拟测试不等于 iPhone 真机验收。
 
 ## 翻译与 Context
+
+主网页默认提前显示正在识别的尾句译文。英文通常从两个词开始，中文和日文通常从三个有效字符开始；完整短句也可提前显示。随着原文增长，译文会在原位置修订。**预译不写入历史快照，也不触发朗读**。正式提交仍沿用原来的稳定性判断。
+
+8024 当前使用固定间隔：首版预译不用等待刷新周期，后续同一尾句最早每 1.2 秒更新一次；原文长度变化不足 12 个字符时，最短间隔为 2.4 秒。GPU 负载保护已关闭。其他客户端默认只收正式译文，可按 [WebSocket 协议](docs/API.md#translation_preview) 请求预译。
 
 启用 OpenAI 兼容翻译后端：
 

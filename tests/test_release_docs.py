@@ -14,6 +14,7 @@ PUBLIC_DOCS = (
     ROOT / "docs" / "API.md",
     ROOT / "docs" / "DEPLOYMENT.md",
     ROOT / "docs" / "releases" / "2026-12-14-gufo-reading.md",
+    ROOT / "docs" / "releases" / "2026-12-19-translation-preview.md",
     ROOT / "tools" / "gufo_lab" / "README.md",
     ROOT / "docs" / "SECURITY_SCAN.md",
 )
@@ -34,6 +35,7 @@ def test_public_release_documents_exist_and_are_linked():
         "docs/API.md",
         "docs/DEPLOYMENT.md",
         "docs/releases/2026-12-14-gufo-reading.md",
+        "docs/releases/2026-12-19-translation-preview.md",
         "tools/gufo_lab/README.md",
         "docs/SECURITY_SCAN.md",
     ):
@@ -55,6 +57,19 @@ def test_deployed_gufo_profile_parses_without_changing_qwen_client_contract(monk
     assert args.segment_final_redecode and not args.final_redecode_on_stop
     binding = ASREngineRegistry(object(), qwen_backend=args.backend).get()
     assert binding.id == "qwen3-asr" and binding.streaming
+
+
+def test_documented_preview_profile_uses_fixed_intervals(monkeypatch):
+    from voxbridge.cli.demo_streaming_ws import parse_args
+
+    guide = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    profile = re.search(r"```text\n(--translation-min-interval-sec .*?)\n```", guide, re.DOTALL)
+    assert profile
+    monkeypatch.setattr(sys, "argv", ["voxbridge-streaming-ws", *shlex.split(profile[1])])
+    args = parse_args()
+    assert args.translation_min_interval_sec == 1.2
+    assert args.translation_min_delta_chars == 12
+    assert args.translation_preview_gpu_target == 0
 
 
 def test_public_user_documents_are_portable_and_sanitized():

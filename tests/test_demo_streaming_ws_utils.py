@@ -1709,7 +1709,7 @@ def test_index_template_prefers_committed_sentence_events_for_stream_ui():
     assert "const tentativeTail = resolveTentativeTail(" in INDEX_HTML_TEMPLATE
     assert "if (USE_COMMITTED_SENTENCE_EVENTS) {" in INDEX_HTML_TEMPLATE
     assert "const rows = committedRows.slice();" in INDEX_HTML_TEMPLATE
-    assert 'rows.push({ sid: "__tail__", zh: tail, en: "", reading: currentTailReading });' in INDEX_HTML_TEMPLATE
+    assert 'rows.push({ sid: "__tail__", zh: tail, en: currentTranslationTail, reading: currentTailReading });' in INDEX_HTML_TEMPLATE
 
 
 def test_index_template_allows_scrolling_the_paired_view():
@@ -1781,7 +1781,7 @@ def test_index_template_uses_backend_stability_for_tentative_tail():
     assert "function updateCommittedTentativeTailFromBackend" in INDEX_HTML_TEMPLATE
     assert "readBackendStability(msg)" in INDEX_HTML_TEMPLATE
     assert "source.stability" in INDEX_HTML_TEMPLATE
-    assert 'rows.push({ sid: "__tail__", zh: tail, en: "", reading: currentTailReading });' in INDEX_HTML_TEMPLATE
+    assert "msg.preview_id !== currentPreviewId" in INDEX_HTML_TEMPLATE
 
 
 def test_index_template_uses_stop_only_finish_mode():

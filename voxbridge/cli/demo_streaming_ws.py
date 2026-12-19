@@ -63,6 +63,7 @@ from voxbridge.streaming.segment_policy import SegmentPolicy
 from voxbridge.streaming.reading_flow import format_reading_text, reading_placement
 from voxbridge.streaming.submission_policy import DecodeObservation, PendingClausePolicy, StableCandidate
 from voxbridge.streaming.text_pool import dedup_segment_join, trim_prefix_overlap
+from voxbridge.streaming.translation_preview import Preview, TailTranslations
 from voxbridge.streaming.vad_support import AudioPreRollBuffer, create_silero_onnx_observer
 from voxbridge.tts.broadcast import (
     TTSBroadcastHub,
@@ -2187,6 +2188,7 @@ class OpenAIAPITranslator:
         target_language: Optional[str] = None,
         translation_direction: Optional[str] = None,
         strict_target_language: bool = False,
+        preview: bool = False,
     ) -> str:
         src = str(text or "").strip()
         if not src:
@@ -2227,7 +2229,8 @@ class OpenAIAPITranslator:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(self.chat_url, data=data, headers=headers, method="POST")
             with self._lock:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                timeout = min(self.timeout_sec, 1.5) if preview else self.timeout_sec
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
             payload = json.loads(raw)
             out = self._extract_content(payload)
@@ -2237,6 +2240,8 @@ class OpenAIAPITranslator:
                 last_out = out
             if finish_reason != "length":
                 return out
+            if preview:
+                return ""
             next_tokens = min(int(retry_limit), max(max_tokens * 2, 128))
             if next_tokens <= max_tokens:
                 return out or last_out
@@ -3027,6 +3032,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
   let currentTextTail = "";
   let currentTailReading = null;
   let currentTranslationTail = "";
+  let currentPreviewId = null;
+  let previewHandoff = null;
   let lastPartialSeq = 0;
   let awaitingFinal = false;
   let pendingFinalResolve = null;
@@ -3184,6 +3191,9 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     }
     currentTextTail = "";
     currentTailReading = null;
+    currentTranslationTail = "";
+    currentPreviewId = null;
+    previewHandoff = null;
   }
 
   function readBackendStability(msg){
@@ -3958,7 +3968,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
     for (const item of subtitleSentencePairs) {
       const sid = String(item.sid || `row-${committedRows.length + 1}`);
       const zh = String(item.zh || "").trim();
-      const en = String(item.en || "").trim();
+      const en = String(item.en || (previewHandoff?.sid === sid ? previewHandoff.text : "")).trim();
       if (!zh && !en) continue;
       committedRows.push({ sid, zh, en, reading: item.reading });
     }
@@ -3966,7 +3976,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
 
     const rows = committedRows.slice();
     if (tail) {
-      rows.push({ sid: "__tail__", zh: tail, en: "", reading: currentTailReading });
+      rows.push({ sid: "__tail__", zh: tail, en: currentTranslationTail, reading: currentTailReading });
     }
     return rows;
   }
@@ -4777,6 +4787,17 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         { sliceCommit: !!msg.slice_commit, reading: msg.reading }
       );
       const hasTail = typeof msg.tentative_text === "string";
+      // Keep the visible draft in place during the official request, without
+      // storing a non-matching preview in the committed subtitle history.
+      if (!msg.preview_translation && currentTranslationTail && currentTailReading &&
+          currentTailReading.paragraph_id === msg.reading?.paragraph_id) {
+        previewHandoff = { sid: msg.sentence_id, text: currentTranslationTail };
+      }
+      currentPreviewId = null;
+      currentTranslationTail = "";
+      if (msg.preview_translation) {
+        updateCommittedSentenceTranslation(msg.sentence_id, msg.preview_translation);
+      }
       if (hasTail) updateCommittedTentativeTailFromBackend(msg.tentative_text, readBackendStability(msg), msg.tail_reading);
       if (!changed && !hasTail) return;
       trimSubtitleHistory();
@@ -4811,6 +4832,13 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
       renderSubtitles();
       return;
     }
+    if (msg.type === "translation_preview") {
+      if (!currentTextTail || currentPreviewId === null || msg.preview_id !== currentPreviewId) return;
+      previewHandoff = null;
+      currentTranslationTail = String(msg.translation || "").trim();
+      renderSubtitles(true);
+      return;
+    }
     if (msg.type === "sentence_translation") {
       if (!USE_COMMITTED_SENTENCE_EVENTS) return;
       lastPartialAt = Date.now();
@@ -4818,6 +4846,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
         sid: String(msg.sentence_id || ""),
         len: String(msg.translation || "").trim().length,
       });
+      if (previewHandoff?.sid === msg.sentence_id) previewHandoff = null;
       updateCommittedSentenceTranslation(msg.sentence_id, msg.translation || "", msg.reading);
       renderSubtitles(true);
       return;
@@ -4864,7 +4893,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
           lastPartialTraceSeq = lastPartialSeq;
         }
         updateCommittedTentativeTailFromBackend(tentativeTail, stability, msg.tail_reading);
-        currentTranslationTail = "";
+        currentPreviewId = msg.preview_id ?? null;
+        if (currentPreviewId === null) currentTranslationTail = "";
         renderSubtitles();
         if (running) {
           setStatus(listeningStatus(selectedInputSource()), "ok");
@@ -4890,6 +4920,8 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
 
       setCurrentSegmentText("");
       updateCommittedTentativeTailFromBackend(String(msg.tentative_text || "").trim(), readBackendStability(msg), msg.tail_reading);
+      previewHandoff = null;
+      currentPreviewId = null;
       currentTranslationTail = "";
       renderSubtitles();
       awaitingFinal = false;
@@ -5109,6 +5141,7 @@ INDEX_HTML_TEMPLATE = r"""<!doctype html>
           language: selectedAsrLanguage(),
           asr_engine: selectedAsrEngine(),
           translation_direction: selectedTranslationDirection(),
+          translation_preview: true,
           asr_context_terms: asrContextTerms,
         })
       );
@@ -6745,6 +6778,7 @@ def _create_app(
         initial_translation_source, initial_translation_target = _resolve_direction_languages(initial_translation_direction)
         translation_runtime = SimpleNamespace(
             task=None,
+            preview_enabled=False,
             parallelism=max(1, int(getattr(args, "translation_workers", 3))),
             queue=asyncio.Queue(maxsize=256),
             direction=initial_translation_direction,
@@ -8292,6 +8326,7 @@ def _create_app(
             *,
             sentence_id: str,
             revision: int,
+            preview: bool = False,
         ) -> str:
             if translator is None:
                 return ""
@@ -8329,6 +8364,8 @@ def _create_app(
                     }
                     if translator_accepts_direction:
                         translate_kwargs["translation_direction"] = direction
+                    if preview and isinstance(translator, OpenAIAPITranslator):
+                        translate_kwargs["preview"] = True
                     if strict_target_language and translator_accepts_strict_target_language:
                         translate_kwargs["strict_target_language"] = True
                     try:
@@ -8365,7 +8402,7 @@ def _create_app(
                             translator_accepts_strict_target_language
                         ),
                     )
-                    if translator_accepts_strict_target_language:
+                    if translator_accepts_strict_target_language and not preview:
                         quality_retry_count = 1
                         out = await _invoke_translator(strict_target_language=True)
                     if _translation_needs_target_language_retry(out, target_language):
@@ -8391,6 +8428,9 @@ def _create_app(
                         )
                         out = ""
             except Exception as e:
+                if preview:
+                    _trace_event("translation_preview_failed", seq=seq_hint, error=type(e).__name__)
+                    return ""
                 stats.last_error = f"translate failed: {e}"
                 logger.warning("translation failed peer=%s err=%s", peer, e)
                 _trace_event(
@@ -8409,7 +8449,7 @@ def _create_app(
                 return ""
             latency = time.monotonic() - t0
             _trace_event(
-                "translation_done",
+                "translation_preview_done" if preview else "translation_done",
                 seq=int(seq_hint or 0),
                 language=str(language or ""),
                 source_language=str(source_language or ""),
@@ -8435,6 +8475,48 @@ def _create_app(
                     len(out or ""),
                 )
             return str(out or "").strip()
+
+        async def _translate_preview(item: Preview) -> str:
+            return await _translate_sentence_once(
+                item.text, item.language, item.seq, item.source, item.target, item.direction,
+                sentence_id=item.sentence_id, revision=item.version, preview=True,
+            )
+
+        async def _publish_preview(item: Preview, translated: str) -> None:
+            if finish_requested or stop_consumer.is_set():
+                return
+            await _send_json({
+                "type": "translation_preview", "preview_id": item.version,
+                "seq": item.seq, "is_stable": False, "translation": _reading_text(translated),
+            })
+            _trace_event("translation_preview_sent", seq=item.seq, preview_id=item.version,
+                         sentence_id=item.sentence_id, src_chars=len(item.text), out_chars=len(translated))
+
+        previews = TailTranslations(
+            interval=float(getattr(args, "translation_min_interval_sec", 0.4)),
+            delta=int(getattr(args, "translation_min_delta_chars", 12)),
+            gpu_target=int(getattr(args, "translation_preview_gpu_target", 0)),
+            busy=lambda: finish_requested or translation_runtime.task is not None or not translation_runtime.queue.empty(),
+            translate=_translate_preview, publish=_publish_preview,
+        )
+
+        def _offer_preview(payload: Dict[str, Any]) -> None:
+            text = str(payload.get("tentative_text") or "").strip()
+            source = translation_runtime.source_language
+            cjk = _has_cjk_script(text)
+            units = sum(c.isalnum() for c in text) if cjk else _translation_unit_size(text, cjk=False)
+            if (finish_requested or not text or len(text) > 240
+                    or payload.get("stability", {}).get("reason") == "reset_guard_hold"
+                    or not _text_matches_source_language(text, source)
+                    or _streaming_context_run(text)
+                    or (units < (3 if cjk else 2) and not _reading_sentence_end(text))):
+                previews.clear()
+                return
+            payload["preview_id"] = previews.offer(
+                f"{subtitle_state.stream_uid}-{subtitle_state.next_sentence_id}", text,
+                str(payload.get("language") or source), source, translation_runtime.target_language,
+                translation_runtime.direction, int(payload.get("seq") or 0),
+            )
 
         def _mark_latest_translation_request(
             sentence_id: str,
@@ -8534,7 +8616,11 @@ def _create_app(
             )
             if current_item is None:
                 return ""
-            translated = await _translate_sentence_once(
+            cached = current_item.pop("preview_match", None)
+            translated = cached[1] if cached and cached[0] == sentence_text else ""
+            if translated:
+                _trace_event("translation_preview_reused", sentence_id=sentence_id, revision=revision)
+            translated = translated or await _translate_sentence_once(
                 sentence_text,
                 language,
                 int(seq_hint or 0),
@@ -11400,6 +11486,10 @@ def _create_app(
                     "reading": committed_reading,
                     "tentative_text": following_text,
                 }
+                match = previews.exact(sentence_id, sentence, translation_runtime.direction)
+                if match:
+                    subtitle_state.sentence_items[-1]["preview_match"] = (sentence, match)
+                    event["preview_translation"] = _reading_text(match)
                 _attach_stability(
                     event,
                     is_stable=True,
@@ -11542,6 +11632,10 @@ def _create_app(
 
         async def _send_json(payload: Dict[str, Any]) -> None:
             payload.setdefault("asr_engine", engine_binding.id)
+            if payload.get("type") in {"sentence_committed", "sentence_reset", "final", "translation_direction"}:
+                previews.clear()
+            elif payload.get("type") == "partial" and translation_runtime.preview_enabled:
+                _offer_preview(payload)
             if payload.get("type") in {"partial", "final", "sentence_committed"}:
                 payload["tail_reading"] = _tail_reading(
                     str(payload.get("tentative_text", "")),
@@ -13096,6 +13190,10 @@ def _create_app(
                                     await translation_runtime.task
                             translation_runtime.task = None
                             translation_runtime.queue = asyncio.Queue(maxsize=256)
+                            previews.clear()
+                            translation_runtime.preview_enabled = bool(
+                                translator is not None and payload.get("translation_preview") is True
+                            )
                             translation_runtime.latest_by_sentence.clear()
                             translation_runtime.direction = requested_translation_direction
                             (
@@ -13170,6 +13268,7 @@ def _create_app(
                                     "type": "started",
                                     "language": session_force_language or "",
                                     "translation_direction": str(translation_runtime.direction or "zh2en"),
+                                    "translation_preview": translation_runtime.preview_enabled,
                                     "translation_source_language": str(translation_runtime.source_language or ""),
                                     "translation_target_language": str(translation_runtime.target_language or ""),
                                     "tts_available": bool(tts_runtime.available),
@@ -13352,6 +13451,7 @@ def _create_app(
             if consumer_task is not None:
                 with suppress(asyncio.CancelledError, Exception):
                     await consumer_task
+            await previews.close()
             if translation_runtime.task is not None and not translation_runtime.task.done():
                 translation_runtime.task.cancel()
             if translation_runtime.task is not None:
@@ -13602,13 +13702,19 @@ def parse_args() -> argparse.Namespace:
         "--translation-min-interval-sec",
         type=float,
         default=0.25,
-        help="Minimum interval between translation updates for partial text",
+        help="Minimum seconds between preview requests for the same uncommitted tail",
     )
     p.add_argument(
         "--translation-min-delta-chars",
         type=int,
         default=6,
-        help="Minimum text length delta to trigger translation before interval timeout",
+        help="Smaller length changes wait twice the preview interval",
+    )
+    p.add_argument(
+        "--translation-preview-gpu-target",
+        type=int,
+        default=0,
+        help="Soft GPU busy target in percent for previews only (0 disables load monitoring)",
     )
     p.add_argument(
         "--translation-workers",
@@ -14040,7 +14146,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ssl-certfile", default=None, help="Path to TLS certificate file (enables HTTPS/WSS)")
     p.add_argument("--ssl-keyfile", default=None, help="Path to TLS private key file")
     p.add_argument("--log-level", default="info", choices=["critical", "error", "warning", "info", "debug"])
-    return p.parse_args()
+    args = p.parse_args()
+    if not 0 <= args.translation_preview_gpu_target <= 100:
+        p.error("--translation-preview-gpu-target must be between 0 and 100")
+    return args
 
 
 def _uvicorn_run_options(args: argparse.Namespace) -> Dict[str, Any]:

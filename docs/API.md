@@ -415,6 +415,7 @@ translations, alignment counters, and audio queues.
   "type": "start",
   "language": "English",
   "translation_direction": "en2zh",
+  "translation_preview": true,
   "asr_context_terms": ["Elisha", "Jordan"]
 }
 ```
@@ -425,6 +426,9 @@ Fields:
   the backend, typically `Chinese`, `English`, or `Japanese`.
 - `translation_direction`: optional translation direction. Supported values:
   `zh2en`, `en2zh`, and `ja2zh`. Unknown values fall back to `zh2en`.
+- `translation_preview`: optional boolean, off unless explicitly requested.
+  The main web page requests it. `started.translation_preview` reports
+  whether a translator is available and previews were enabled.
 - `asr_context_terms`: optional array of short glossary terms. Field presence is
   significant: a non-empty array overrides the configured context schedule, an
   empty array explicitly disables context, and an omitted field preserves the
@@ -600,6 +604,7 @@ Sent after `start` is applied.
   "type": "started",
   "language": "English",
   "translation_direction": "en2zh",
+  "translation_preview": true,
   "translation_source_language": "English",
   "translation_target_language": "中文",
   "tts_available": true,
@@ -625,7 +630,8 @@ Streaming ASR state update. This is generating text and can still change.
   "state_text": "Current ASR state text",
   "delta_text": "new suffix",
   "text_reset": false,
-  "tentative_text": "newest uncommitted tail",
+  "tentative_text": "The next train",
+  "preview_id": 12,
   "committed_text": "up to 100 recent solidified source subtitles",
   "translation": "up to 100 recent committed translations",
   "seq": 42,
@@ -638,8 +644,8 @@ Streaming ASR state update. This is generating text and can still change.
     "segment_id": 1,
     "seq": 42,
     "committed_count": 3,
-    "tentative_chars": 24,
-    "unstable_chars": 24
+    "tentative_chars": 14,
+    "unstable_chars": 14
   }
 }
 ```
@@ -650,6 +656,56 @@ whether a sentence is stable from local word lists or punctuation heuristics.
 row limit is configured by `--subtitle-snapshot-history-size` (default `100`).
 Use sentence events keyed by `sentence_id` for the canonical incremental stream;
 the backend does not trim its internal meeting state when it trims a snapshot.
+
+### `translation_preview`
+
+When enabled, an eligible `partial` carries an integer `preview_id` for
+its current `tentative_text`. An unchanged draft keeps its ID. Match the
+ID, not `seq`: multiple partials can describe the same draft. Previews are
+optional, may be revised, and never change sentence stability or trigger TTS.
+
+The server normally waits for two Latin words or three alphanumeric
+characters in a CJK draft. A complete short sentence can qualify earlier.
+Empty drafts, tails longer than 240 characters, language mismatches, held
+ASR resets and detected glossary echoes skip previewing. These checks do
+not limit the length of a committed translation.
+
+```json
+{
+  "type": "translation_preview",
+  "preview_id": 12,
+  "seq": 42,
+  "is_stable": false,
+  "translation": "下一班列车"
+}
+```
+
+Display only the matching ID in the current tail paragraph, never as a new
+history row. A newer partial can keep the previous translation visible while
+waiting for its replacement. Clear the preview on a partial without an ID,
+commit, reset, or final. The server can reuse one of the last three
+successful previews only when the sentence ID, source text and direction
+match exactly. In that case `sentence_committed.preview_translation` bridges
+the handoff until the revision-checked `sentence_translation` event.
+Otherwise the main page may keep the previous draft visible temporarily in
+the same paragraph, without storing it as the committed translation.
+Compatibility snapshots contain only committed translations.
+
+Each connection has at most one preview request in flight and one replaceable
+candidate. New preview requests yield to queued sentence work. The first
+eligible draft skips the interval; subsequent drafts wait at least
+`--translation-min-interval-sec`, twice that interval for length changes
+below `--translation-min-delta-chars`. The comparison uses the absolute
+length difference from the last request, not edit distance. Stale results
+are discarded. See the [8024 profile](DEPLOYMENT.md#translation-preview-profile).
+
+`--translation-preview-gpu-target 70` enables optional preview throttling
+when a single Linux DRM `gpu_busy_percent` sensor is available. It samples
+the whole GPU every 250 ms. With this target, previews pause at a rolling
+mean of 65% and resume below 60% (four to twelve samples). Only the newest
+pending candidate is retained.
+ASR, committed translations and TTS are not throttled; this is not a hardware
+limit. With no usable sensor, or the default target of 0, fixed intervals apply.
 
 ### `sentence_committed`
 
@@ -1323,13 +1379,19 @@ Relevant recent events:
 - `candidate_action`: records whether a completed candidate was committed,
   upgraded, or skipped as structural segment overlap, including its candidate
   index, sentence ID, revision, and text hash.
+- `translation_preview_done`: preview inference completed, including results
+  that may be stale or empty. `translation_preview_sent` counts results sent
+  to the client; `translation_preview_failed` records an inference error.
+- `translation_preview_reused`: an exact preview match avoided another model
+  call. The official translation event still follows normal revision checks.
 - `translation_stale_drop`: records a superseded translation request rejected
   during `pre_inference` or `post_inference`, with queued/current revisions and
   source hashes.
-- `translation_target_language_mismatch`: the first built-in translation result
-  did not match the English target script and a strict retry was requested.
-- `translation_target_language_rejected`: the strict retry remained
-  mixed-language and was withheld from subtitles and TTS.
+- `translation_target_language_mismatch`: the first built-in translation
+  result did not match the target script. Only committed work retries with
+  a strict prompt.
+- `translation_target_language_rejected`: the result failed the target
+  language check and was withheld from subtitles and TTS.
 - `early_translation_stability_wait`: records the first-seen timestamp, stable
   age, hit count, required thresholds, and short-English classification while a
   terminal sentence remains tentative.

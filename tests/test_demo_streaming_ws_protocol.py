@@ -382,6 +382,70 @@ def _login_tts_owner(client: TestClient) -> str:
     return hashlib.sha256(f"auth:{token}".encode()).hexdigest()
 
 
+@pytest.mark.parametrize("direction,language,text", [
+    ("en2zh", "English", "The next train is arriving"),
+    ("zh2en", "Chinese", "下一班列车就要到了"),
+    ("ja2zh", "Japanese", "次の電車が到着します"),
+])
+def test_preview_precedes_commit_and_does_not_start_tts(direction, language, text):
+    class ASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            state.language, state.text = language, text
+            return state
+
+    synth = _FakeTTSSynthesizer()
+    translator = _FakeTranslator()
+    app = _create_app(_args(), ASR(), translator=translator, tts_synthesizer=synth)
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json(dict(type="start", translation_direction=direction, translation_preview=True))
+        assert ws.receive_json()["translation_preview"] is True
+        ws.send_bytes(np.array([1200, -1200]*1600, dtype="<i2").tobytes())
+        partial = ws.receive_json()
+        assert partial["type"] == "partial" and not partial["translation"]
+        preview = ws.receive_json()
+        assert preview["type"] == "translation_preview" and not preview["is_stable"]
+        assert preview["preview_id"] == partial["preview_id"]
+        assert text in preview["translation"] and translator.calls[0][1] == language
+        assert not synth.calls
+        ws.send_bytes(np.array([1200, -1200]*1600, dtype="<i2").tobytes())
+        repeat = ws.receive_json()
+        assert repeat["type"] == "partial" and repeat["preview_id"] == preview["preview_id"]
+        assert repeat["translation"] == "" and len(translator.calls) == 1
+
+
+@pytest.mark.parametrize("revised", [False, True])
+def test_preview_handoff_requires_exact_committed_source(revised):
+    draft = "The train arrives at five."
+    final = "The train arrives at six." if revised else draft
+
+    class ASR(_FakeASR):
+        def streaming_transcribe(self, wav, state):
+            state.language, state.text = "English", draft
+            return state
+
+        def finish_streaming_transcribe(self, state):
+            state.text = final
+            return state
+
+    args = _args()
+    args.final_redecode_on_stop = False
+    translator = _FakeTranslator()
+    with TestClient(_create_app(args, ASR(), translator=translator)) as client, client.websocket_connect("/ws") as ws:
+        ws.receive_json()
+        ws.send_json(dict(type="start", translation_direction="en2zh", translation_preview=True))
+        _receive_until_type(ws, "started")
+        ws.send_bytes(np.array([1200, -1200]*1600, dtype="<i2").tobytes())
+        preview = _receive_until_type(ws, "translation_preview")
+        ws.send_json({"type": "finish"})
+        commit = _receive_until_type(ws, "sentence_committed")
+        assert commit.get("preview_translation") == (None if revised else preview["translation"])
+        official = _receive_until_type(ws, "sentence_translation")
+        assert final in official["translation"] and official["is_stable"]
+        assert official["sentence_id"] == commit["sentence_id"]
+        assert len(translator.calls) == (2 if revised else 1)
+
+
 def test_ws_ready_partial_final_flow():
     app = _create_app(_args(), _FakeASR())
     client = TestClient(app)
